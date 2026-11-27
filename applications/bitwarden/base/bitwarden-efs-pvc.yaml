@@ -8,4 +8,4 @@ spec:
   storageClassName: efs-sc  # 使用现有的 EFS 存储类
   resources:
     requests:
-      storage: 10Gi  # EFS 按实际使用计费
+      storage: 5Gi  # EFS 不限制容量、按实际用量计费；此值仅为 PVC 必填项，创建后不可修改
