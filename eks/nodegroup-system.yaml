@@ -4,7 +4,7 @@ kind: ClusterConfig
 metadata:
   name: eks-karpenter-env
   region: ap-southeast-1
-  version: "1.35"
+  version: "1.36"
 
 managedNodeGroups:
   - name: system
