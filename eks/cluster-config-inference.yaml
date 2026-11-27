@@ -102,3 +102,13 @@ addons:
             labelSelector:
               matchLabels:
                 app: ebs-csi-controller
+  - name: aws-efs-csi-driver
+    version: latest
+    # 本集群的 EFS 卷均为静态 PV，不需要动态创建 access point，controller 置 0 副本
+    configurationValues: |-
+      controller:
+        replicaCount: 0
+  - name: vpc-cni
+    version: latest
+  - name: kube-proxy
+    version: latest
