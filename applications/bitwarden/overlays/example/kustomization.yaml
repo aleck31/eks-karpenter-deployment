@@ -17,6 +17,9 @@ configMapGenerator:
       - BW_DOMAIN=bitwarden.yourdomain.com
       - globalSettings__mail__replyToEmail=no-reply@yourdomain.com
       - adminSettings__admins=admin@yourdomain.com
+    # 安装凭据与 SMTP 账号放在本目录的 env 文件中（权限 600，不入库），格式见 deployment-guide.md 步骤 2
+    # envs:
+    #   - bitwarden-secrets.env
   - name: bitwarden-backup-config
     behavior: merge
     literals:

@@ -6,14 +6,14 @@
 
 ### 部署特点
 - **单容器部署** - 所有服务打包在一个镜像中
-- **资源优化** - 最低 256MB RAM 即可运行
-- **数据库** - 使用 SQLite 存储在 EFS 上
+- **资源需求** - 单容器内运行多个 .NET 服务，实测内存约 800Mi；清单按 768Mi request / 1536Mi limit 配置
+- **数据库** - 使用 SQLite 存储在 EFS 上，因此只能单副本运行（Deployment 使用 `Recreate` 策略）
 - **ARM64 支持** - 运行在 Karpenter ARM64 节点上
 - **配置简单** - 环境变量配置，无需复杂 Helm
 
 ## 📁 部署文件结构
 
-采用 kustomize base + overlay，环境相关取值（namespace、域名、邮箱）不入库。
+采用 kustomize base + overlay，环境相关取值（namespace、域名、邮箱、凭据、备份目标）不入库。
 
 ```
 applications/bitwarden/
@@ -27,6 +27,8 @@ applications/bitwarden/
 ├── overlays/
 │   ├── example/                      # 入库：示例取值，供复制
 │   └── <env-name>/                   # 不入库：真实取值
+│       ├── kustomization.yaml
+│       └── bitwarden-secrets.env     # 安装凭据与 SMTP 账号（权限 600）
 └── deployment-guide.md     # 本部署指南
 ```
 
@@ -47,7 +49,7 @@ applications/bitwarden/
 ## 🔧 部署配置
 
 ### 配置方式说明
-所有配置通过编辑 `bitwarden-configmap.yaml` 文件实现，例如：
+`base/bitwarden-configmap.yaml` 列出全部键及占位值；随环境变化的值在 `overlays/<env-name>/kustomization.yaml` 中覆盖，安装凭据与 SMTP 账号放在 overlay 目录的 `bitwarden-secrets.env` 中（见步骤 2）。主要的键如下：
 
 ### 1. 环境变量配置
 
@@ -88,11 +90,17 @@ kubectl create namespace <namespace>
 ```bash
 cp -r overlays/example overlays/<env-name>
 
-# 编辑 namespace 与三项配置：
-#   BW_DOMAIN                             访问域名
-#   globalSettings__mail__replyToEmail    发信回复地址
-#   adminSettings__admins                 管理员邮箱
+# 编辑 namespace、域名/邮箱，以及备份目标（bitwarden-backup-config）
 vi overlays/<env-name>/kustomization.yaml
+
+# 安装凭据与 SMTP 账号单独放在 env 文件中，并取消 kustomization.yaml 中 envs 两行的注释
+cat > overlays/<env-name>/bitwarden-secrets.env <<'EOF'
+BW_INSTALLATION_ID=<installation-id>
+BW_INSTALLATION_KEY=<installation-key>
+globalSettings__mail__smtp__username=<smtp-username>
+globalSettings__mail__smtp__password=<smtp-password>
+EOF
+chmod 600 overlays/<env-name>/bitwarden-secrets.env
 ```
 
 > `.gitignore` 默认忽略 `overlays/` 下全部目录、仅放行 `example/`，真实取值不会误提交。
@@ -108,23 +116,22 @@ kubectl apply -k overlays/<env-name>
 
 ### 步骤 4: 获取安装凭据
 
-首次部署需在 https://bitwarden.com/host/ 获取 installation id/key，
-填入 overlay 后重新 apply。
+在 https://bitwarden.com/host/ 获取 installation id/key，填入 `bitwarden-secrets.env` 后执行 `kubectl apply -k overlays/<env-name>`，再 `kubectl -n <namespace> rollout restart deployment/bitwarden` 使其生效。
 
 ### 步骤 5: 验证部署
 ```bash
-kubectl get all -n bitwarden
+kubectl get all -n <namespace>
 
 # 检查 Pod 状态
-kubectl get pods -n bitwarden -o wide
-kubectl logs -n bitwarden deployment/bitwarden -f
+kubectl get pods -n <namespace> -o wide
+kubectl logs -n <namespace> deployment/bitwarden -f
 
 # 检查服务状态
-kubectl get svc -n bitwarden
-kubectl get ingress -n bitwarden
+kubectl get svc -n <namespace>
+kubectl get ingress -n <namespace>
 
 # 检查存储状态
-kubectl get pvc -n bitwarden
+kubectl get pvc -n <namespace>
 ```
 
 ### 步骤 6: 启用公网访问
@@ -141,15 +148,22 @@ kubectl get pvc -n bitwarden
 2. **Origin domain**: 选择刚创建的 VPC Origin
 3. **Viewer protocol policy**: Redirect HTTP to HTTPS
 4. **Allowed HTTP methods**: GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE
-5. **Origin request policy**: CORS-S3Origin 或 AllViewer
-6. **Alternate domain name (CNAME)**: 添加你的域名 (如: bitwarden.yourdomain.com)
-7. **SSL certificate**: 选择对应域名的 ACM 证书
+5. **Cache policy**: CachingDisabled。API 响应不带 `Cache-Control`，若使用按源站头缓存的策略，CloudFront 会把 404/500 按默认 10 秒缓存，且缓存键不含 `Authorization`，导致不同用户之间互相拿到对方的错误响应
+6. **Origin request policy**: AllViewer（转发 `Authorization` 与 Host 等全部请求头）
+7. **Alternate domain name (CNAME)**: 添加你的域名 (如: bitwarden.yourdomain.com)
+8. **SSL certificate**: 选择对应域名的 ACM 证书（us-east-1）
 
 #### 6.3 配置域名解析
 ```
 在 Route 53 或你的 DNS 提供商中创建 CNAME 记录，例如:
 bitwarden.yourdomain.com → d1234567890.cloudfront.net
 ```
+
+#### 6.4 添加 HSTS
+
+ALB 只有 HTTP:80 监听，会把 `X-Forwarded-Proto` 设为 `http`，应用对 `/admin` 等路径生成的重定向因此指向 `http://`，Admin 门户的 cookie 也不带 `Secure`。给分发的默认行为挂一个 Response headers policy，加上 `Strict-Transport-Security: max-age=31536000`：浏览器收到后会在本地把这类 `http://` 跳转升级为 HTTPS 再发出，cookie 不会以明文发送。除非域名下所有子域都已支持 HTTPS，否则不要勾选 `includeSubDomains`。
+
+验证：`curl -sI https://bitwarden.yourdomain.com/admin/` 的响应包含 `strict-transport-security`；`Location` 仍是 `http://` 属预期。
 
 **最终实现访问路径**:
 ```
@@ -162,25 +176,24 @@ bitwarden.yourdomain.com → d1234567890.cloudfront.net
 
 ### 查看应用日志
 ```bash
-kubectl logs -n bitwarden deployment/bitwarden -f
+kubectl logs -n <namespace> deployment/bitwarden -f
 ```
 
 ### 重启服务
 ```bash
-kubectl rollout restart deployment/bitwarden -n bitwarden
+kubectl rollout restart deployment/bitwarden -n <namespace>
 ```
 
 ### 更新配置
 ```bash
 # 修改 base/bitwarden-configmap.yaml 或 overlays/<env-name>/kustomization.yaml 后
 kubectl apply -k overlays/<env-name>
-kubectl rollout restart deployment/bitwarden -n bitwarden
+kubectl rollout restart deployment/bitwarden -n <namespace>
 ```
 
-### 扩缩容
-```bash
-kubectl scale deployment bitwarden --replicas=2 -n bitwarden
-```
+### 副本数
+
+SQLite 不支持多实例同时写入，`replicas` 必须保持为 1；不要扩容或配置 HPA。
 
 ## 🔄 备份和恢复
 
@@ -282,20 +295,20 @@ kubectl -n <namespace> logs -f job/<上一步的 job 名>
 
 #### Pod 启动失败
 ```bash
-kubectl describe pod -n bitwarden [pod-name]
-kubectl logs -n bitwarden [pod-name]
+kubectl describe pod -n <namespace> [pod-name]
+kubectl logs -n <namespace> [pod-name]
 ```
 
 #### 存储卷问题
 ```bash
-kubectl describe pvc -n bitwarden bitwarden-data
+kubectl describe pvc -n <namespace> bitwarden-data
 kubectl get storageclass efs-sc
 ```
 
 #### 网络连接问题
 ```bash
 # 测试 Service 连接
-kubectl run test-curl --image=curlimages/curl:latest --rm -it --restart=Never -- curl -I http://bitwarden-service.bitwarden.svc.cluster.local/alive
+kubectl run test-curl --image=curlimages/curl:latest --rm -it --restart=Never -- curl -I http://bitwarden-service.<namespace>.svc.cluster.local/alive
 
 # 测试 Internal ALB 连接
 kubectl run test-curl --image=curlimages/curl:latest --rm -it --restart=Never -- curl -I http://<internal-alb-dns>/alive
@@ -304,36 +317,37 @@ kubectl run test-curl --image=curlimages/curl:latest --rm -it --restart=Never --
 ### 调试命令
 ```bash
 # 进入容器调试
-kubectl exec -it -n bitwarden deployment/bitwarden -- /bin/bash
+kubectl exec -it -n <namespace> deployment/bitwarden -- /bin/bash
 
 # 查看配置文件
-kubectl exec -n bitwarden deployment/bitwarden -- ls -la /etc/bitwarden/
+kubectl exec -n <namespace> deployment/bitwarden -- ls -la /etc/bitwarden/
 
 # 查看环境变量
-kubectl exec -n bitwarden deployment/bitwarden -- env | grep BW_
+kubectl exec -n <namespace> deployment/bitwarden -- env | grep BW_
 ```
 
 ## 📝 更新升级
 
 ### 镜像更新
-```bash
-# 更新到最新版本
-kubectl set image deployment/bitwarden -n bitwarden bitwarden=ghcr.io/bitwarden/self-host:beta
 
-# 查看更新状态
-kubectl rollout status deployment/bitwarden -n bitwarden
+镜像使用 `ghcr.io/bitwarden/lite:latest` 且 `imagePullPolicy: Always`，Pod 每次重建都会拉取当时的最新版本。新版本可能包含数据库迁移，升级前先手动触发一次备份：
+
+```bash
+kubectl -n <namespace> create job bitwarden-backup-manual-$(date +%s) --from=cronjob/bitwarden-backup
+kubectl -n <namespace> rollout restart deployment/bitwarden
+kubectl -n <namespace> rollout status deployment/bitwarden
 ```
 
 ### 配置更新
 ```bash
 # 更新配置后重启
 kubectl apply -k overlays/<env-name>
-kubectl rollout restart deployment/bitwarden -n bitwarden
+kubectl rollout restart deployment/bitwarden -n <namespace>
 ```
 
 ## 📚 参考资料
 
-- [Bitwarden 统一部署官方文档](https://bitwarden.com/help/install-and-deploy-unified-beta/)
-- [Bitwarden GitHub 仓库](https://github.com/bitwarden/self-host/tree/main/docker-unified)
+- [Bitwarden Lite 官方部署文档](https://bitwarden.com/help/install-and-deploy-lite/)
+- [Bitwarden Lite 镜像源码](https://github.com/bitwarden/self-host/tree/main/bitwarden-lite)
 - [AWS Load Balancer Controller 文档](https://kubernetes-sigs.github.io/aws-load-balancer-controller/)
 - [EFS CSI Driver 文档](https://github.com/kubernetes-sigs/aws-efs-csi-driver)
