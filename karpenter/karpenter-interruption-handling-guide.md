@@ -29,7 +29,7 @@ EC2 事件 → EventBridge Rules → SQS Queue → Karpenter 轮询
 | 集群 | eks-karpenter-env |
 | 区域 | ap-southeast-1 |
 | Account | 123456789012 |
-| Karpenter 版本 | v1.14.4 (Helm) |
+| Karpenter 版本 | v1.15.3 (Helm) |
 | Karpenter IAM Role | eksctl 生成的 Pod Identity Role（名称动态，见下方查询命令） |
 | 认证方式 | Pod Identity |
 | AWS Profile | me |

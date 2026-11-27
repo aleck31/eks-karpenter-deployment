@@ -116,7 +116,7 @@ aws iam put-role-policy --role-name "KarpenterIRSA-${ROLE_SUFFIX}" \
 ### 2.3 使用 Helm 安装 Karpenter
 
 ```bash
-export KARPENTER_VERSION=1.14.4   # LTS，对照上游兼容矩阵选择
+export KARPENTER_VERSION=1.15.3   # 对照上游兼容矩阵选择；K8s 1.37 需 ≥1.15
 
 # Helm 只在首次安装时创建 CRD，升级不会更新，需先单独应用
 helm pull oci://public.ecr.aws/karpenter/karpenter --version "${KARPENTER_VERSION}" --untar --untardir /tmp/karpenter-chart
