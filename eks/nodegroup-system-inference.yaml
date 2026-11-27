@@ -10,7 +10,7 @@ kind: ClusterConfig
 metadata:
   name: inference-env
   region: us-west-2
-  version: "1.36"
+  version: "1.37"
 
 # 该集群的 eksctl-inference-env-cluster 栈状态为 IMPORT_COMPLETE（资源导入而非正常创建），
 # eksctl 因此判定为非自身管理的集群，要求显式声明 VPC。

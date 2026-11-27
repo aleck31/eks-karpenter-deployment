@@ -14,7 +14,7 @@
 
 ## 🔧 技术栈
 
-- **AWS EKS**: 托管 Kubernetes 服务 (v1.35)
+- **AWS EKS**: 托管 Kubernetes 服务 (v1.37)
 - **节点调度**: EC2 System Node Group (Spot) + Karpenter v1.15.3
 - **认证**: Pod Identity
 - **存储**: EBS GP3, EFS, S3
