@@ -7,7 +7,10 @@ metadata:
   labels:
     app: bitwarden
 spec:
-  replicas: 1  # 单实例部署
+  replicas: 1  # SQLite 只能单实例
+  # 先停旧 Pod 再起新 Pod，避免两个实例同时写同一个 SQLite 文件
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: bitwarden
