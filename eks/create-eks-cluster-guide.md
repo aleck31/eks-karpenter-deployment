@@ -606,3 +606,19 @@ aws efs delete-file-system --file-system-id $EFS_ID --profile lab
 3. EFS 和 S3 的成本需要考虑在内
 4. 定期检查和更新组件版本
 5. 监控集群资源使用情况和成本
+
+## 节点补丁
+
+节点不在原机上打补丁，补丁随新 AMI 生效：
+
+- Karpenter 节点：NodeClass 用 `alias: al2023@latest`，新 AMI 发布后按 drift 逐台替换，无需操作。
+- 托管节点组（system）：没有自动替换，定期执行，已是最新时不做任何事：
+
+```bash
+./eks/upgrade-nodegroup-ami.sh eks/nodegroup-system.yaml
+```
+
+账号若有 Patch Manager 关联以 `InstanceIds=*` 为目标（`AWS-RunPatchBaseline` 默认 `RebootIfNeeded`），
+它会命中 EKS 节点：每台新节点上线约 2 分钟后装包并重启、驱逐其上的 Pod，长期运行的节点每个周期重启一次。
+`RebootIfNeeded` 只要装了包就重启，不论该包是否需要。应把关联目标改为只包含需要原机打补丁的实例
+（例如 `tag:Patch=true`），不要用全局 `RebootOption=NoReboot`——那会让其他机器的内核补丁一直不生效。
