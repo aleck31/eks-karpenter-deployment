@@ -21,7 +21,9 @@ applications/bitwarden/
 │   ├── kustomization.yaml
 │   ├── bitwarden-configmap.yaml      # 环境无关配置
 │   ├── bitwarden-efs-pvc.yaml        # EFS 持久卷声明
-│   └── bitwarden-deployment.yaml     # 应用部署 + Service + Ingress
+│   ├── bitwarden-deployment.yaml     # 应用部署 + Service + Ingress
+│   ├── bitwarden-backup.yaml         # 每日备份 CronJob + ServiceAccount/RBAC
+│   └── backup.py                     # 备份脚本（以 ConfigMap 挂载）
 ├── overlays/
 │   ├── example/                      # 入库：示例取值，供复制
 │   └── <env-name>/                   # 不入库：真实取值
@@ -182,20 +184,97 @@ kubectl scale deployment bitwarden --replicas=2 -n bitwarden
 
 ## 🔄 备份和恢复
 
-### 数据备份
+### 每日备份（CronJob）
+
+`bitwarden-backup` CronJob 每天 02:00（时区由 overlay 设置）运行，与 Bitwarden Pod 调度到同一节点，对 `vault.db` 做 SQLite 在线备份并通过 `integrity_check` 后，连同 `identity.pfx`、`data-protection/` 与版本元数据打包上传 S3，保留最近 `BACKUP_KEEP` 份。失败时可经 SES 发邮件通知。
+
+备份目标与通知地址在 overlay 的 `bitwarden-backup-config` 中设置；S3/SES 权限通过 Pod Identity 授予：
+
 ```bash
-# 备份 SQLite 数据库
-kubectl exec -n bitwarden deployment/bitwarden -- cp /etc/bitwarden/vault.db /tmp/
-kubectl cp bitwarden/[pod-name]:/tmp/vault.db ./vault-backup-$(date +%Y%m%d).db
+export CLUSTER_NAME=<cluster-name> AWS_ACCOUNT_ID=<account-id> AWS_DEFAULT_REGION=<region> PROFILE=<profile>
+export NAMESPACE=<namespace> BUCKET=<backup-bucket> PREFIX=Backups/bitwarden/ \
+       SES_REGION=<ses-region> NOTIFY_FROM=no-reply@yourdomain.com
+
+# 信任策略：仅本集群的 Pod Identity 可代入
+cat > /tmp/bw-backup-trust.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [{
+    "Effect": "Allow",
+    "Principal": { "Service": "pods.eks.amazonaws.com" },
+    "Action": ["sts:AssumeRole", "sts:TagSession"],
+    "Condition": {
+      "StringEquals": { "aws:SourceAccount": "${AWS_ACCOUNT_ID}" },
+      "ArnEquals": { "aws:SourceArn": "arn:aws:eks:${AWS_DEFAULT_REGION}:${AWS_ACCOUNT_ID}:cluster/${CLUSTER_NAME}" }
+    }
+  }]
+}
+EOF
+
+aws iam create-role \
+  --role-name BitwardenBackupRole-${CLUSTER_NAME} \
+  --assume-role-policy-document file:///tmp/bw-backup-trust.json \
+  --profile ${PROFILE}
+
+# 权限策略：只写/删/列备份前缀；不需要读（恢复用人工凭据）。不配失败邮件可删去 FailureMail
+cat > /tmp/bw-backup-policy.json <<EOF
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    { "Sid": "WriteAndRotateBackups", "Effect": "Allow",
+      "Action": ["s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::${BUCKET}/${PREFIX}*" },
+    { "Sid": "ListBackups", "Effect": "Allow", "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::${BUCKET}",
+      "Condition": { "StringLike": { "s3:prefix": "${PREFIX}*" } } },
+    { "Sid": "FailureMail", "Effect": "Allow", "Action": "ses:SendEmail",
+      "Resource": "arn:aws:ses:${SES_REGION}:${AWS_ACCOUNT_ID}:identity/*",
+      "Condition": { "StringEquals": { "ses:FromAddress": "${NOTIFY_FROM}" } } }
+  ]
+}
+EOF
+
+aws iam put-role-policy \
+  --role-name BitwardenBackupRole-${CLUSTER_NAME} \
+  --policy-name BitwardenBackupAccess \
+  --policy-document file:///tmp/bw-backup-policy.json \
+  --profile ${PROFILE}
+
+# Pod Identity 关联（serviceAccount 须与清单一致）
+aws eks create-pod-identity-association \
+  --cluster-name ${CLUSTER_NAME} \
+  --namespace ${NAMESPACE} \
+  --service-account bitwarden-backup \
+  --role-arn arn:aws:iam::${AWS_ACCOUNT_ID}:role/BitwardenBackupRole-${CLUSTER_NAME} \
+  --region ${AWS_DEFAULT_REGION} \
+  --profile ${PROFILE}
 ```
 
-### 数据恢复
+桶若使用 SSE-KMS，需另加该密钥的 `kms:GenerateDataKey`。
+
+验证：手动触发一次并查看结果
+
 ```bash
-# 恢复 SQLite 数据库
-kubectl cp ./vault-backup.db bitwarden/[pod-name]:/tmp/
-kubectl exec -n bitwarden deployment/bitwarden -- cp /tmp/vault-backup.db /etc/bitwarden/vault.db
-kubectl rollout restart deployment/bitwarden -n bitwarden
+kubectl -n <namespace> create job bitwarden-backup-manual-$(date +%s) --from=cronjob/bitwarden-backup
+kubectl -n <namespace> logs -f job/<上一步的 job 名>
+# 期望输出：uploaded vault-sqlite-<时间>-v<版本>.tar.gz (... bytes, N users, app <版本>)
 ```
+
+归档内容：
+
+| 文件 | 作用 |
+|------|------|
+| `vault-backup.db` | 一致性快照（WAL 已合并） |
+| `identity.pfx` | 令牌签名证书；缺失则恢复后所有会话需重新登录 |
+| `data-protection/` | ASP.NET Core 数据保护密钥；缺失则部分服务端受保护数据无法解开 |
+| `backup-metadata.json` | 备份时的 appVersion、gitHash 与镜像 digest，用于恢复时匹配版本 |
+
+### 数据恢复
+
+1. 下载并解包归档，查看 `backup-metadata.json` 确认版本。
+2. `kubectl -n <namespace> scale deploy/bitwarden --replicas=0`
+3. 用一个挂载 `bitwarden-data` PVC 的临时 Pod，将 `vault-backup.db` 放到 `vault.db`，并删除旧的 `vault.db-wal`、`vault.db-shm`；文件属主为 uid 1001。`identity.pfx`、`data-protection/` 与当前不一致时一并替换。
+4. 备份版本与当前镜像不同时，先把镜像固定为元数据中的 `imageID`，再 `scale --replicas=1`。
 
 ## 🐛 故障排除
 

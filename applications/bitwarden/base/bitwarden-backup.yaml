@@ -1,0 +1,107 @@
+# 每日备份 CronJob，逻辑见 backup.py。S3/SES 权限经 Pod Identity 绑定到 ServiceAccount bitwarden-backup。
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: bitwarden-backup
+---
+# 只读 Pod 状态，用于记录备份时运行的镜像 digest
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: bitwarden-backup
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: bitwarden-backup
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: bitwarden-backup
+subjects:
+  - kind: ServiceAccount
+    name: bitwarden-backup
+---
+# 占位值，由 overlays/<env>/ 覆盖
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: bitwarden-backup-config
+data:
+  AWS_REGION: "your-region"
+  BACKUP_BUCKET: "your-backup-bucket"
+  BACKUP_PREFIX: "bitwarden/"
+  BACKUP_KEEP: "90"
+  TZ: "Etc/UTC"          # 归档文件名中时间戳的时区
+  NOTIFY_TO: ""          # 留空则失败时不发邮件
+  NOTIFY_FROM: ""        # 须为 SES 已验证身份
+  NOTIFY_SES_REGION: ""  # 留空则用 AWS_REGION
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: bitwarden-backup
+spec:
+  schedule: "0 2 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app: bitwarden-backup
+        spec:
+          serviceAccountName: bitwarden-backup
+          restartPolicy: Never
+          # 与 Bitwarden Pod 同节点：两者经同一个 NFS 客户端访问 SQLite，加锁行为与 Pod 内操作一致
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app: bitwarden
+                  topologyKey: kubernetes.io/hostname
+          # 与 Bitwarden 容器写入 /etc/bitwarden 的 uid 一致
+          securityContext:
+            runAsUser: 1001
+            runAsGroup: 1001
+            runAsNonRoot: true
+          containers:
+            - name: backup
+              image: public.ecr.aws/aws-cli/aws-cli:latest
+              command: ["python3", "/scripts/backup.py"]
+              envFrom:
+                - configMapRef:
+                    name: bitwarden-backup-config
+              env:
+                - name: HOME
+                  value: /tmp
+              resources:
+                requests:
+                  cpu: 50m
+                  memory: 128Mi
+                limits:
+                  memory: 256Mi
+              volumeMounts:
+                - name: data
+                  mountPath: /data
+                - name: scripts
+                  mountPath: /scripts
+          volumes:
+            - name: data
+              persistentVolumeClaim:
+                claimName: bitwarden-data
+            - name: scripts
+              configMap:
+                name: bitwarden-backup-script

@@ -17,6 +17,26 @@ configMapGenerator:
       - BW_DOMAIN=bitwarden.yourdomain.com
       - globalSettings__mail__replyToEmail=no-reply@yourdomain.com
       - adminSettings__admins=admin@yourdomain.com
+  - name: bitwarden-backup-config
+    behavior: merge
+    literals:
+      - AWS_REGION=<your-region>
+      - BACKUP_BUCKET=your-backup-bucket
+      - BACKUP_PREFIX=Backups/bitwarden/
+      - TZ=Asia/Singapore
+      - NOTIFY_TO=you@yourdomain.com
+      - NOTIFY_FROM=no-reply@yourdomain.com
+      - NOTIFY_SES_REGION=<ses-region>
 
 generatorOptions:
   disableNameSuffixHash: true
+
+patches:
+  # 备份调度时区，与 bitwarden-backup-config 的 TZ 保持一致
+  - target:
+      kind: CronJob
+      name: bitwarden-backup
+    patch: |
+      - op: replace
+        path: /spec/timeZone
+        value: Asia/Singapore
