@@ -32,4 +32,5 @@ data:
   
   # 可选配置
   globalSettings__disableUserRegistration: "true"  # 设为 false 可开启用户注册
+  globalSettings__enableEmailVerification: "true"  # 注册 token 只经邮件发送；为 false 时接口直接返回 token，可被脚本批量注册
   adminSettings__admins: "admin@yourdomain.com"     # 管理员邮箱

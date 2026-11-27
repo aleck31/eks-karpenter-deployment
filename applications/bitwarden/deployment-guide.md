@@ -72,6 +72,7 @@ applications/bitwarden/
 | 变量 | 值 | 说明 |
 |------|----|----- |
 | **globalSettings__disableUserRegistration** | true | 禁用用户注册 |
+| **globalSettings__enableEmailVerification** | true | 开放注册时要求邮箱验证；为 false 时注册接口直接返回 token，可被脚本批量注册 |
 | **adminSettings__admins** | admin@yourdomain.com  | 管理员邮箱 |
 
 ## 🚀 部署步骤
