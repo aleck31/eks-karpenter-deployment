@@ -212,7 +212,7 @@ SQLite 不支持多实例同时写入，`replicas` 必须保持为 1；不要扩
 
 ### 每日备份（CronJob）
 
-`bitwarden-backup` CronJob 每天 02:00（时区由 overlay 设置）运行，与 Bitwarden Pod 调度到同一节点，对 `vault.db` 做 SQLite 在线备份并通过 `integrity_check` 后，连同 `identity.pfx`、`data-protection/` 与版本元数据打包上传 S3，保留最近 `BACKUP_KEEP` 份。失败时可经 SES 发邮件通知。
+`bitwarden-backup` CronJob 每天 02:00（时区由 overlay 设置）运行，与 Bitwarden Pod 调度到同一节点，对 `vault.db` 做 SQLite 在线备份并通过 `integrity_check` 后，连同 `identity.pfx`、`data-protection/`、`attachments/` 与版本元数据打包上传 S3，保留最近 `BACKUP_KEEP` 份。失败时可经 SES 发邮件通知。
 
 备份目标与通知地址在 overlay 的 `bitwarden-backup-config` 中设置；S3/SES 权限通过 Pod Identity 授予：
 
@@ -293,13 +293,14 @@ kubectl -n <namespace> logs -f job/<上一步的 job 名>
 | `vault-backup.db` | 一致性快照（WAL 已合并） |
 | `identity.pfx` | 令牌签名证书；缺失则恢复后所有会话需重新登录 |
 | `data-protection/` | ASP.NET Core 数据保护密钥；缺失则部分服务端受保护数据无法解开 |
+| `attachments/` | 条目附件与文件型 Send（以文件形式存放，不在 `vault.db` 内） |
 | `backup-metadata.json` | 备份时的 appVersion、gitHash 与镜像 digest，用于恢复时匹配版本 |
 
 ### 数据恢复
 
 1. 下载并解包归档，查看 `backup-metadata.json` 确认版本。
 2. `kubectl -n <namespace> scale deploy/bitwarden --replicas=0`
-3. 用一个挂载 `bitwarden-data` PVC 的临时 Pod，将 `vault-backup.db` 放到 `vault.db`，并删除旧的 `vault.db-wal`、`vault.db-shm`；文件属主为 uid 1001。`identity.pfx`、`data-protection/` 与当前不一致时一并替换。
+3. 用一个挂载 `bitwarden-data` PVC 的临时 Pod，将 `vault-backup.db` 放到 `vault.db`，并删除旧的 `vault.db-wal`、`vault.db-shm`；文件属主为 uid 1001。`identity.pfx`、`data-protection/` 与当前不一致时一并替换，`attachments/` 按归档内容还原。`vault.db` 必须与 `data-protection/` 一起恢复，否则 `User.Key` 无法解包。
 4. 备份版本与当前镜像不同时，先把镜像固定为元数据中的 `imageID`，再 `scale --replicas=1`。
 
 ## 🐛 故障排除

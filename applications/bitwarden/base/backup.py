@@ -1,4 +1,4 @@
-"""Bitwarden Lite daily backup: SQLite online snapshot + identity.pfx + data-protection + version metadata -> S3.
+"""Bitwarden Lite daily backup: SQLite online snapshot + identity.pfx + data-protection + attachments + version metadata -> S3.
 
 Runs in the bitwarden-backup CronJob with the Bitwarden PVC mounted at /data. Needs the aws CLI and
 S3 PutObject/DeleteObject/ListBucket on the prefix (plus ses:SendEmail if failure mail is configured).
@@ -74,6 +74,9 @@ def backup():
             t.add(meta, "backup-metadata.json")
             t.add(f"{DATA}/identity.pfx", "identity.pfx")
             t.add(f"{DATA}/data-protection", "data-protection")
+            # Item attachments and file Sends live on disk, not in vault.db
+            if os.path.isdir(f"{DATA}/attachments"):
+                t.add(f"{DATA}/attachments", "attachments")
         aws("s3", "cp", archive, f"s3://{BUCKET}/{PREFIX}{name}", "--only-show-errors")
         print(f"uploaded {name} ({os.path.getsize(archive)} bytes, {users} users, app {version})")
     keys = json.loads(aws("s3api", "list-objects-v2", "--bucket", BUCKET, "--prefix", f"{PREFIX}vault-sqlite-",
