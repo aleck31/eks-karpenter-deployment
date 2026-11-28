@@ -32,6 +32,8 @@ spec:
         envFrom:
         - configMapRef:
             name: bitwarden-config
+        - secretRef:
+            name: bitwarden-mail   # SMTP 密码；从 Secrets Manager 取值创建（见 deployment-guide）
         
         # 资源限制
         resources:

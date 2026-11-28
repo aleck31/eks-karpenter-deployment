@@ -28,7 +28,7 @@ applications/bitwarden/
 │   ├── example/                      # 入库：示例取值，供复制
 │   └── <env-name>/                   # 不入库：真实取值
 │       ├── kustomization.yaml
-│       └── bitwarden-secrets.env     # 安装凭据与 SMTP 账号（权限 600）
+│       └── bitwarden-secrets.env     # 安装凭据与 SMTP 用户名（权限 600；SMTP 密码走 Secret bitwarden-mail）
 └── deployment-guide.md     # 本部署指南
 ```
 
@@ -67,9 +67,11 @@ applications/bitwarden/
 | **globalSettings__mail__replyToEmail** | no-reply@yourdomain.com | 回复邮箱 |
 | **globalSettings__mail__smtp__host** | your-smtp-host | SMTP 服务器 |
 | **globalSettings__mail__smtp__port** | 587 | SMTP 端口 |
-| **globalSettings__mail__smtp__ssl** | true | SSL 启用 |
+| **globalSettings__mail__smtp__ssl** | false | 587 走 STARTTLS 时为 false；465 隐式 TLS 才为 true |
+| **globalSettings__mail__smtp__startTls** | true | 587 端口恒走 STARTTLS |
 | **globalSettings__mail__smtp__username** | your-smtp-username | SMTP 用户名 |
-| **globalSettings__mail__smtp__password** | your-smtp-password | SMTP 密码 |
+
+> 注：端口 587 时 Bitwarden 固定使用 STARTTLS（`useSsl = port==587 && !SslOverride ? false : Ssl`），`ssl` 取值不影响行为。SMTP 密码不放在 ConfigMap，改用 Secret `bitwarden-mail`（见步骤 2）。
 
 ### 3. 安全配置
 
@@ -98,10 +100,21 @@ cat > overlays/<env-name>/bitwarden-secrets.env <<'EOF'
 BW_INSTALLATION_ID=<installation-id>
 BW_INSTALLATION_KEY=<installation-key>
 globalSettings__mail__smtp__username=<smtp-username>
-globalSettings__mail__smtp__password=<smtp-password>
 EOF
 chmod 600 overlays/<env-name>/bitwarden-secrets.env
 ```
+
+SMTP 密码不放进上面的文件，改用 Secret `bitwarden-mail`（deployment 以 `envFrom.secretRef` 注入）。若密码存放在 Secrets Manager，直接取值创建，不落盘：
+
+```bash
+kubectl -n <namespace> create secret generic bitwarden-mail \
+  --from-literal=globalSettings__mail__smtp__password="$(aws secretsmanager get-secret-value \
+    --secret-id <secret-id> --profile <profile> --region <region> \
+    --query SecretString --output text | python3 -c 'import sys,json;print(json.load(sys.stdin)["password"])')" \
+  --dry-run=client -o yaml | kubectl apply -f -
+```
+
+> 该 Secret 是静态副本，不随 Secrets Manager 自动轮换；源密码变更后重跑此命令并 `rollout restart deploy/bitwarden`。
 
 > `.gitignore` 默认忽略 `overlays/` 下全部目录、仅放行 `example/`，真实取值不会误提交。
 

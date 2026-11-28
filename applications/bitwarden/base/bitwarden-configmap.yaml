@@ -25,10 +25,11 @@ data:
   # SMTP 配置 - 需要根据你的 SMTP 服务器修改
   globalSettings__mail__replyToEmail: "no-reply@yourdomain.com"  # 替换为你的邮箱
   globalSettings__mail__smtp__host: "your-smtp-host"         # 替换为你的 SMTP 服务器
-  globalSettings__mail__smtp__port: "587"                    # 替换为你的 SMTP 端口
-  globalSettings__mail__smtp__ssl: "true"                   # 根据 SMTP 服务器设置
+  globalSettings__mail__smtp__port: "587"                    # 587 走 STARTTLS
+  globalSettings__mail__smtp__ssl: "false"                  # 587+STARTTLS 时为 false；465 隐式 TLS 才为 true
+  globalSettings__mail__smtp__startTls: "true"              # 587 端口恒走 STARTTLS
   globalSettings__mail__smtp__username: "your-smtp-username"  # 替换为你的 SMTP 用户名
-  globalSettings__mail__smtp__password: "your-smtp-password"     # 替换为你的 SMTP 密码
+  # SMTP 密码不在此 ConfigMap：由 Secret bitwarden-mail 注入（见 deployment-guide 步骤 2）
   
   # 可选配置
   globalSettings__disableUserRegistration: "true"  # 设为 false 可开启用户注册
