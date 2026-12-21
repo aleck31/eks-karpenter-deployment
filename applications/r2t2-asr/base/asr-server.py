@@ -950,22 +950,36 @@ def _error_response(e: ApiError, headers: dict | None = None) -> JSONResponse:
 
 # --- HTTP ---
 
-def decode_audio(data: bytes) -> np.ndarray | None:
-    """Any container ffmpeg reads -> 16 kHz mono float32."""
+def decode_upload(upload) -> np.ndarray | None:
+    """An uploaded file object (any container ffmpeg reads) -> 16 kHz mono float32.
+
+    Copied to a temporary file in pieces rather than read into memory or piped: ffmpeg 4.4's
+    CAF demuxer needs a seekable input and returned no audio, with exit code 0, from stdin.
+    """
+    import tempfile
+
+    upload.seek(0)
+    with tempfile.NamedTemporaryFile(suffix=".upload") as f:
+        shutil.copyfileobj(upload, f, 1 << 20)
+        f.flush()
+        return decode_audio(f.name)
+
+
+def decode_audio(path: str) -> np.ndarray | None:
+    """An audio file ffmpeg reads -> 16 kHz mono float32."""
     if shutil.which("ffmpeg"):
-        p = subprocess.run(["ffmpeg", "-v", "error", "-i", "pipe:0", "-f", "s16le",
+        p = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-f", "s16le",
                             "-ac", "1", "-ar", str(SR), "pipe:1"],
-                           input=data, capture_output=True, timeout=600)
+                           capture_output=True, timeout=600)
         if p.returncode != 0:
             return None
         audio = np.frombuffer(p.stdout, dtype=np.int16).astype(np.float32)
         del p  # the PCM bytes: as large again as half the float array
         audio /= 32768.0  # in place: a / b would hold a second float copy at the peak
         return audio
-    import io
     import soundfile as sf
     try:
-        wav, sr = sf.read(io.BytesIO(data), dtype="float32", always_2d=False)
+        wav, sr = sf.read(path, dtype="float32", always_2d=False)
     except Exception:
         return None
     if wav.ndim > 1:
@@ -1465,7 +1479,7 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
         return _error_response(ApiError(
             "Word timestamps need the forced aligner, which this deployment does not load",
             "unsupported_value", "timestamp_granularities"))
-    audio = await _run(decode_audio, await file.read())
+    audio = await _run(decode_upload, file.file)
     if audio is None or len(audio) == 0:
         return _error_response(ApiError("Could not decode the uploaded audio.",
                                         "invalid_audio", "file"))
@@ -1600,7 +1614,7 @@ async def alignments(file: UploadFile = File(...), text: str = Form(...),
     tokens = _aligner.tokenize(script)
     if not tokens:
         return _error_response(ApiError("text has nothing to align", "invalid_value", "text"))
-    audio = await _run(decode_audio, await file.read())
+    audio = await _run(decode_upload, file.file)
     if audio is None or len(audio) == 0:
         return _error_response(ApiError("Could not decode the uploaded audio.",
                                         "invalid_audio", "file"))

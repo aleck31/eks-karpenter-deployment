@@ -46,7 +46,7 @@ multipart/form-data：
 
 | 字段 | 说明 |
 |------|------|
-| `file` | 必填。任意 ffmpeg 可解码的音频 |
+| `file` | 必填。音频文件，格式见下方“上传格式” |
 | `model` | 接受并忽略（只有一个模型） |
 | `language` | ISO-639-1/3 代码：`zh`、`en`（及 `cmn`、`zh-cn` 等）；不填自动识别 |
 | `prompt` | 上下文提示，传给模型 |
@@ -79,6 +79,13 @@ multipart/form-data：
  "segments": [{"id": 0, "start": 1.36, "end": 5.44, "text": "州长办公室表示，伤者中有十九人是警察。"}, …],
  "usage": {"type": "duration", "seconds": 73}}
 ```
+
+### 上传格式
+
+服务端用 ffmpeg 4.4 解码，统一转成 16 kHz 单声道 16-bit 再识别；`/v1/audio/transcriptions` 与 `/v1/audio/alignments` 相同。实测可用：WAV（16-bit、float32）、AIFF、FLAC、CAF（PCM、ALAC）、MP3、M4A/AAC、Ogg Opus、WebM Opus。
+
+- 已有的音频按原格式上传即可，先转成 WAV 不会提高准确率。
+- 现有准确率数据都是在 FLEURS 无损音频上测的，有损格式（MP3、AAC、Opus）及其码率对准确率的影响尚未实测。
 
 ### diarized_json：说话人分离
 
@@ -134,7 +141,7 @@ multipart/form-data：
 
 | 字段 | 说明 |
 |------|------|
-| `file` | 必填。任意 ffmpeg 可解码的音频 |
+| `file` | 必填。音频文件，格式见上文“上传格式” |
 | `text` | 必填。音频中说的文本，可含标点（用于切句） |
 | `language` | `zh`、`en`；不填按文本是否含汉字判断 |
 | `response_format` | `json`（默认）、`srt`、`vtt` |
