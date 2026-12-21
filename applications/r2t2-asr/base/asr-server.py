@@ -1277,8 +1277,7 @@ UNCOVERED_UNKNOWN_S = 1.0
 UNCOVERED_PAUSE_S = 0.5  # a longer pause ends a run of uncovered words (the VAD's own cut)
 SPEAKER_LIMIT_WARNING = {
     "code": "speaker_limit_reached",
-    "message": f"The diarizer used all {DIARIZER_MAX_SPEAKERS} of its speaker slots. If more "
-               "people spoke, speech that matched none of them is labelled \"unknown\"."}
+    "message": f"Speaker limit ({DIARIZER_MAX_SPEAKERS}) reached; unmatched speech is labelled \"unknown\"."}
 
 
 def _write_wav(path: Path, audio: np.ndarray) -> None:

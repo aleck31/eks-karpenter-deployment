@@ -138,7 +138,7 @@ multipart/form-data：
                "text": "……", "speaker": "unknown"}, …],
  "usage": {"type": "duration", "seconds": 4500},
  "warnings": [{"code": "speaker_limit_reached",
-               "message": "The diarizer used all 8 of its speaker slots. If more people spoke, speech that matched none of them is labelled \"unknown\"."}]}
+               "message": "Speaker limit (8) reached; unmatched speech is labelled \"unknown\"."}]}
 ```
 
 - `speaker: "unknown"` 类型仍是字符串，SDK 照常解析；但 OpenAI 文档只说标签是 `A`、`B`、…
