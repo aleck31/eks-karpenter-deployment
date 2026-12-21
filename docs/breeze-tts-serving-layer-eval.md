@@ -93,7 +93,7 @@ vLLM-Omni 提供 `vllm_omni/entrypoints/openai/tts_adapters/breeze_tts_2.py`
 `max_num_seqs=2` 与 `=4` 的单请求延迟差 3.33s，即第 3、4 个请求的等待时间。
 并发不超过 `max_num_seqs` 时两配置无差异。
 
-**seed 语义变更。** 同 seed 同输入连续 5 轮输出字节一致，vLLM-Omni 内部可复现。
+**seed 语义变更。** 同 seed 同输入连续 5 轮输出字节一致（逐个发送，无并发），vLLM-Omni 内部可复现。并发合批时 take 会变，见 [#7](https://github.com/aleck31/eks-karpenter-deployment/issues/7)。
 但其采样器与 `breeze_infer` 不同，同 seed 在两种服务层下产出不同采样轨迹
 （同一文本输出时长 18.16s 与 15.68s）。参考音频决定说话人特征，seed 决定采样轨迹，
 故音色不受影响；已通过听辨确认。已注册声纹存储的 seed 在迁移后指向不同输出。
@@ -142,7 +142,7 @@ vLLM-Omni 提供 `vllm_omni/entrypoints/openai/tts_adapters/breeze_tts_2.py`
 | 并发 2 / 4 | 全部 200，无 429 |
 | 长文本分段 | 410 字 3 段，ASR 回转标记 10/10，转写/原文 0.946 |
 | 三种输出模式 | 字节一致（batch / `stream_format=audio` / `sse`） |
-| 同 seed 复现 | 两次字节完全一致 |
+| 同 seed 复现 | 两次字节完全一致（无并发） |
 | 声纹注册表 | 26 个完好，预置声纹可直接调用 |
 | 多段 RTF | 0.205（单段 0.417），分段并发生效 |
 | 显存 | 整卡 24094 MiB 已用、8036 MiB 空闲 |

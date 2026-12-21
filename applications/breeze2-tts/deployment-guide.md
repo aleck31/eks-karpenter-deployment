@@ -225,7 +225,7 @@ curl -s -H "Authorization: Bearer $KEY" "https://<host>/v1/audio/voices" | head 
 | `codec_chunk_ramp` | `[1, 2, 4, 5]` | 同上 |
 | `max_model_len` | 2048 | 模型上下文，见「已知限制」 |
 
-**改动配置会改变采样轨迹。** 同一 seed 只在同一配置下可复现。
+**改动配置会改变采样轨迹。** 同一 seed 只在同一配置下、且没有其他请求同时合成时可复现：后端把并发请求合批计算，batch 组成会改变 take（[#7](https://github.com/aleck31/eks-karpenter-deployment/issues/7)）。
 
 **改 `max_num_seqs` 必须同步改 `BREEZE_BACKEND_CONCURRENCY`**，两者分别是后端的
 批容量与 adapter 的分段并发上限。只改前者不会报错，但长文本的分段仍按旧上限发送，

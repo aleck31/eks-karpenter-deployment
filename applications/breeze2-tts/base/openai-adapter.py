@@ -10,9 +10,10 @@ Breeze cloning differs from OpenAI's model in two ways that surface here:
   ref_text  Breeze requires a reference clip *and* its exact transcript as a
             pair. Stored per voice; transcribed on registration when not given
             and an ASR is configured.
-  seed      Breeze's sampling is seeded and reproducible within one set of
-            --fast-* flags, so a caller can audition seeds and persist the one
-            they liked onto the voice.
+  seed      Breeze's sampling is seeded, so a caller can audition seeds and
+            persist the one they liked onto the voice. Output repeats byte for
+            byte only under one deploy config and with no concurrent requests:
+            the backend co-batches requests, which changes the take (#7).
 """
 
 import asyncio
