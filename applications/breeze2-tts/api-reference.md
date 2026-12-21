@@ -196,6 +196,8 @@ curl -X POST https://<host>/v1/audio/clone -H "Authorization: Bearer $KEY" \
 ```
 
 `prompt_text` 必需 —— Breeze 不接受只有参考音频而无文字稿的请求。
+`reference_format` 只作临时文件的扩展名，格式以内容识别为准，可照实填写，也可保留
+默认 `wav`。参考音频格式要求与注册声纹相同，见「字段参考」中的「参考音频格式」。
 `cfg_value` 与 `seed` 可选。该端点为扩展，不支持流式。
 
 ## 字段参考
@@ -219,13 +221,20 @@ curl -X POST https://<host>/v1/audio/clone -H "Authorization: Bearer $KEY" \
 | 字段 | 必需 | 说明 |
 |------|------|------|
 | `name` | ✅ | 显示名，可含中文 |
-| `audio_sample` | ✅ | 参考音频，任意 ffmpeg 可解格式；服务端归一化为 -16 LUFS / 16kHz / 单声道 |
+| `audio_sample` | ✅ | 参考音频。推荐 16 kHz / 单声道 / 16-bit WAV，即服务端存储的规格；FLAC、M4A、MP3、Ogg Opus、CAF 等也可，见下文「参考音频格式」 |
 | `consent` | | OpenAI 规范字段，接受但不校验 |
 | `ref_text` | | 扩展。参考音频的**准确**文字稿；省略则自动转写，转写不可用时返回 400 `ref_text_required` |
 | `voice_id` | | 扩展。`[A-Za-z0-9_][A-Za-z0-9._-]{0,63}`；省略则生成 `voice_<16 位十六进制>` |
 | `description` | | 扩展。自由文本备注 |
 | `gender` | | 扩展。`male` `female` `unknown`（默认），由调用方声明 |
 | `seed` | | 扩展。默认 42（后端默认值，显式写入而非留空） |
+
+**参考音频格式。** 推荐上传 16 kHz、单声道、16-bit WAV，这就是服务端最终存储的
+规格，客户端不必再判断格式。其他格式也能用：服务端把上传内容写入临时文件，由
+ffmpeg 按内容识别格式（扩展名不对也不影响），再统一转成 -16 LUFS / 16 kHz / 单声道
+WAV 保存。2026-12-21 实测 WAV、FLAC、M4A (AAC)、MP3、Ogg Opus、CAF (float32) 均可
+注册并合成。上传更高规格（48 kHz、24-bit、float）不会提高克隆质量；MP3、Opus 等
+有损源转成 WAV 后再传也不会改善音质。临时克隆接口的参考音频遵循同样规则。
 
 返回 Voice 对象（见下表），与 `GET /v1/audio/voices/{id}` 相同。
 
