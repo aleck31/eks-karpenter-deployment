@@ -411,12 +411,12 @@ def test_segment_bounds_are_contiguous_and_cut_at_pauses(server):
     assert len(server.segment_bounds(25.0, spans, server.SegmentPolicy(0.0, 30.0))) == 4
 
 
-def test_local_gain_lifts_quiet_window_next_to_loud_one(server):
+def test_window_gain_lifts_quiet_window_next_to_loud_one(server):
     loud = np.full(3 * SR, 0.9, dtype=np.float32)
     quiet = np.full(3 * SR, 10 ** (-55 / 20), dtype=np.float32)
-    out = server.local_gain(np.concatenate([loud, quiet]))
-    assert np.abs(out[3 * SR:]).max() == pytest.approx(10 ** (server.VAD_TARGET_PEAK_DBFS / 20), rel=1e-3)
-    assert np.abs(out[:3 * SR]).max() == pytest.approx(0.9)
+    g = server.window_gains(np.concatenate([loud, quiet]))
+    assert g[1] * quiet.max() == pytest.approx(10 ** (server.VAD_TARGET_PEAK_DBFS / 20), rel=1e-3)
+    assert g[0] == pytest.approx(1.0)
 
 
 def test_vad_gain_only_boosts_and_is_capped(server):

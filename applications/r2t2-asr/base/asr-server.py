@@ -366,9 +366,29 @@ class VadFactory:
         return FireRedStreamVad(self._feat, self._model, post, c)
 
     def speech_spans(self, audio: np.ndarray) -> list[tuple[float, float]]:
-        """(start, end) seconds of each speech span; spans are at most 20 s."""
-        _, result = self.stream().detect_full(_to_int16(local_gain(audio)))
-        return [tuple(t) for t in result["timestamps"]]
+        """(start, end) seconds of each speech span; spans are at most 20 s.
+
+        detect_full on the whole file, computed piece by piece: it already runs the model on
+        independent chunk_max_frame (300 s) chunks, and fbank frames are local, so pieces of
+        that many frames give the same spans. Whole-file features cost ~2.3 GiB per hour.
+        """
+        s = self.stream()
+        per = s.config.chunk_max_frame
+        total = 0 if len(audio) < VAD_WIN else 1 + (len(audio) - VAD_WIN) // VAD_HOP
+        gains = window_gains(audio)
+        g = int(VAD_GAIN_WINDOW_S * SR)
+        results = []
+        for f0 in range(0, total, per):
+            a, b = f0 * VAD_HOP, (min(total, f0 + per) - 1) * VAD_HOP + VAD_WIN
+            piece = audio[a:b].copy()
+            for w in range(a // g, (b - 1) // g + 1):  # each sample takes its window's gain
+                lo, hi = max(a, w * g) - a, min(b, (w + 1) * g) - a
+                piece[lo:hi] *= gains[w]
+            feats, _ = s.audio_feat.extract(_to_int16(piece))
+            probs, _ = s.vad_model.forward(feats.unsqueeze(0))
+            results += [s.postprocessor.process_one_frame(float(p))
+                        for p in probs.reshape(-1).tolist()]
+        return [tuple(t) for t in s.results_to_timestamps(results)]
 
 
 def vad_gain(peak: float) -> float:
@@ -379,14 +399,11 @@ def vad_gain(peak: float) -> float:
     return float(min(10 ** (VAD_MAX_GAIN_DB / 20), max(1.0, want)))
 
 
-def local_gain(audio: np.ndarray) -> np.ndarray:
-    """VAD input with the gain set per VAD_GAIN_WINDOW_S window."""
+def window_gains(audio: np.ndarray) -> np.ndarray:
+    """VAD input gain for each VAD_GAIN_WINDOW_S window of `audio`."""
     n = int(VAD_GAIN_WINDOW_S * SR)
-    out = np.empty_like(audio)
-    for i in range(0, len(audio), n):
-        w = audio[i:i + n]
-        out[i:i + n] = w * vad_gain(float(np.abs(w).max()) if len(w) else 0.0)
-    return out
+    return np.array([vad_gain(float(np.abs(audio[i:i + n]).max()))
+                     for i in range(0, len(audio), n)], dtype=np.float32)
 
 
 class RecentPeak:
@@ -941,7 +958,10 @@ def decode_audio(data: bytes) -> np.ndarray | None:
                            input=data, capture_output=True, timeout=600)
         if p.returncode != 0:
             return None
-        return np.frombuffer(p.stdout, dtype=np.int16).astype(np.float32) / 32768.0
+        audio = np.frombuffer(p.stdout, dtype=np.int16).astype(np.float32)
+        del p  # the PCM bytes: as large again as half the float array
+        audio /= 32768.0  # in place: a / b would hold a second float copy at the peak
+        return audio
     import io
     import soundfile as sf
     try:
