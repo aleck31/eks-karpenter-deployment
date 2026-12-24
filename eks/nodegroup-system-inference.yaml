@@ -36,7 +36,7 @@ vpc:
       us-west-2c: { id: subnet-xxxxxxxxxxxxxxxxc }
 
 managedNodeGroups:
-  - name: system
+  - name: system-v2
     # 机型池放宽以提高 Spot 可得性；均为 ARM64 Graviton，成本低于同规格 x86
     instanceTypes:
       - m8g.large
@@ -52,6 +52,9 @@ managedNodeGroups:
       - r7g.large
       - r7g.xlarge
     amiFamily: AmazonLinux2023
+    # 实际用量约 6G。托管节点组建好后改不了 volumeSize，要换只能新建节点组再删旧的
+    volumeSize: 30
+    volumeType: gp3
     # 最少保留 1 台，避免 Spot 中断时系统组件全部无处调度
     minSize: 1
     maxSize: 3
