@@ -164,3 +164,4 @@ cloudWatch:
       - authenticator
       - controllerManager
       - scheduler
+    logRetentionInDays: 30
