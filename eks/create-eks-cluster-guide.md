@@ -126,6 +126,9 @@ done
 CLUSTER_SG=$(aws eks describe-cluster --name ${CLUSTER_NAME} --profile lab --query 'cluster.resourcesVpcConfig.clusterSecurityGroupId' --output text)
 echo "添加标签到安全组: $CLUSTER_SG"
 aws ec2 create-tags --resources $CLUSTER_SG --tags Key=karpenter.sh/discovery,Value=${CLUSTER_NAME} --profile lab
+
+# S3 网关端点：同区域 S3 与 ECR 镜像层流量不经 NAT 计费；可重复执行，补齐新增的路由表
+AWS_PROFILE=lab ./eks/ensure-s3-gateway-endpoint.sh ${CLUSTER_NAME} <region>
 ```
 
 #### 仅方案 A 需要：更新 aws-auth ConfigMap
