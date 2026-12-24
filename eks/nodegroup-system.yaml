@@ -25,6 +25,8 @@ managedNodeGroups:
     minSize: 1
     maxSize: 3
     desiredCapacity: 2
+    # 系统镜像约 3G；托管节点组的 volumeSize 不能原地修改，需换节点组
+    volumeSize: 30
     privateNetworking: true
     spot: true
     labels:

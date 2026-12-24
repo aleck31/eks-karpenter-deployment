@@ -21,7 +21,7 @@ spec:
   blockDeviceMappings:
     - deviceName: /dev/xvda
       ebs:
-        volumeSize: 100Gi
+        volumeSize: 30Gi
         volumeType: gp3
         deleteOnTermination: true
 
