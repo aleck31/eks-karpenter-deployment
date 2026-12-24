@@ -104,9 +104,10 @@ spec:
           mountPath: /etc/breeze2-tts
           readOnly: true
         resources:
+          # 稳态工作集约 10.9 GiB（进程 8.1 GiB + 页缓存）；冷启动峰值约 15 GiB，不按峰值设 request。
           requests:
             cpu: "2"
-            memory: 8Gi
+            memory: 11Gi
             nvidia.com/gpu: 1
           limits:
             cpu: "4"
