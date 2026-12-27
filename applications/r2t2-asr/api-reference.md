@@ -212,7 +212,7 @@ multipart/form-data：
 
 openai-python 收到未知事件不报错，但会解析成别的事件类型，应按 `event.type` 判断。
 
-延迟（线上实测 30 次，1–6 秒语音）：`x_speaker.completed` 比本次最后一条转录完成晚 P50 135 ms、P95 219 ms；从客户端发出 `commit` 算起 P50 353 ms、P95 436 ms。超时上限 1 秒。
+延迟（线上实测 30 次，1–6 秒语音，服务空闲时）：`x_speaker.completed` 比本次最后一条转录完成晚 P50 135 ms、P95 219 ms；从客户端发出 `commit` 算起 P50 353 ms、P95 436 ms。同时有长录音在做说话人分离时会更慢，不要把这些数当硬截止：超时上限 1 秒，到时返回 `unavailable` / `timeout`。
 
 ### 效果参考
 

@@ -1,6 +1,8 @@
 """Diarizer sidecar logic that needs no model. Runs with numpy, soundfile, fastapi, pydantic."""
 
+import asyncio
 import importlib.util
+import threading
 from pathlib import Path
 
 import numpy as np
@@ -45,3 +47,32 @@ def test_split_slots_moves_a_second_voice_to_unknown(ds):
     assert out == [(0.0, 6.0, 0), (6.0, 9.0, ds.UNKNOWN), (9.0, 12.0, 0), (20.0, 23.0, 1)]
     same = np.stack([a, a, a, a, b])
     assert ds.split_slots(turns, win, same) == turns
+
+
+def test_live_embedding_does_not_wait_behind_a_batch(ds, tmp_path, monkeypatch):
+    # A file's voiceprints and a live utterance's arrive together: the live one must not queue.
+    release = threading.Event()
+
+    def slow_for_batch(path, groups):
+        if "file" in groups:
+            assert release.wait(10)
+        return {k: [1.0] for k in groups}
+
+    wav = tmp_path / "a.wav"
+    wav.write_bytes(b"x")
+    monkeypatch.setattr(ds, "SHARED_DIR", tmp_path.resolve())
+    monkeypatch.setattr(ds, "_speaker", object())
+    monkeypatch.setattr(ds, "_embed_path", slow_for_batch)
+
+    async def run():
+        def req(name, live):
+            return ds.embed(ds.EmbedRequest(path=str(wav), groups={name: [(0.0, 1.0)]}, live=live))
+
+        batch = asyncio.ensure_future(req("file", False))
+        await asyncio.sleep(0.05)
+        live = await asyncio.wait_for(req("u", True), 2)
+        release.set()
+        return live, await batch
+
+    live, batch = asyncio.run(run())
+    assert live == {"embeddings": {"u": [1.0]}} and batch == {"embeddings": {"file": [1.0]}}

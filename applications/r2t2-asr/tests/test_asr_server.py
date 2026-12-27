@@ -1022,8 +1022,9 @@ def _fake_embed(server, monkeypatch, vectors):
     """Sidecar stand-in: the voice of each group by name, its seconds from the spans."""
     calls = []
 
-    async def embed_groups(audio, groups, cap_s=60.0):
+    async def embed_groups(audio, groups, cap_s=60.0, live=False):
         calls.append(groups)
+        assert live == (list(groups) == ["u"])  # realtime utterances take the live lane
         return {k: (vectors.get(k), sum(e - s for s, e in v)) for k, v in groups.items()}
 
     monkeypatch.setattr(server, "embed_groups", embed_groups)

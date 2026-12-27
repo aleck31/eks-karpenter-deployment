@@ -253,7 +253,7 @@ spec:
             cpu: "4"
             memory: 3Gi
           limits:
-            cpu: "4"
+            cpu: "6"
             memory: 4Gi
         # Bound to 127.0.0.1, so probes run inside the container.
         startupProbe:

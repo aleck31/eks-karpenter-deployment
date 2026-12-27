@@ -16,8 +16,8 @@ joined to 9-12 speakers this caught 91-99% of the solo windows put on the wrong 
 marked none of an 8-speaker control. The ASR side also calls long speech outside every turn unknown.
 
 /v1/embed returns speaker-identification voiceprints (ReDimNet2 B3) for spans of a recording.
-It has its own thread, so a live request does not wait behind a long file being diarized.
-Matching and thresholds are the ASR server's (speaker_id.py).
+Live utterances and file batches each have their own thread: neither waits behind a long file
+being diarized, and a live one not behind a batch. Matching and thresholds are the ASR server's (speaker_id.py).
 """
 
 import asyncio
@@ -73,7 +73,8 @@ _pp = None
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diar")
 _busy = asyncio.Lock()
 _speaker = None
-_embed_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk")
+_live_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk-live")
+_batch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk-batch")
 
 
 def _load() -> None:
@@ -137,6 +138,11 @@ def _embed_path(path: Path, groups: dict[str, list[tuple[float, float]]]) -> dic
             v = speaker_vector(np.concatenate(pieces)) if pieces else None
             out[name] = None if v is None else [round(float(x), 6) for x in v]
     return out
+
+
+def _embed_unless_gone(path: Path, groups: dict):
+    """None when the caller gave up (timed out) and removed the file while this waited."""
+    return _embed_path(path, groups) if path.is_file() else None
 
 
 def cap_speakers(preds: np.ndarray, k: int, threshold: float = 0.5) -> np.ndarray:
@@ -304,7 +310,7 @@ def _diarize_path(path: Path, max_speakers: int | None):
 async def _lifespan(_app):
     await asyncio.get_running_loop().run_in_executor(_pool, _load)
     try:
-        await asyncio.get_running_loop().run_in_executor(_embed_pool, _load_speaker)
+        await asyncio.get_running_loop().run_in_executor(_batch_pool, _load_speaker)
     except Exception:  # diarization works without it; identification reports unavailable
         log.exception("speaker model failed to load")
     yield
@@ -340,6 +346,7 @@ async def diarize(req: DiarizeRequest):
 class EmbedRequest(BaseModel):
     path: str
     groups: dict[str, list[tuple[float, float]]]
+    live: bool = False  # a realtime utterance with a deadline
 
 
 @app.post("/v1/embed")
@@ -352,10 +359,14 @@ async def embed(req: EmbedRequest):
         return JSONResponse(status_code=400, content={"error": "path must be a file in the shared directory"})
     t = time.monotonic()
     try:
-        out = await asyncio.get_running_loop().run_in_executor(_embed_pool, _embed_path, path, req.groups)
+        out = await asyncio.get_running_loop().run_in_executor(
+            _live_pool if req.live else _batch_pool, _embed_unless_gone, path, req.groups)
     except ValueError as e:
         return JSONResponse(status_code=400, content={"error": str(e)})
-    log.info("embedded %d groups in %.2f s", len(out), time.monotonic() - t)
+    if out is None:
+        return JSONResponse(status_code=410, content={"error": "the file was removed while waiting"})
+    log.info("embedded %d groups (%s) in %.2f s", len(out), "live" if req.live else "batch",
+             time.monotonic() - t)
     return {"embeddings": out}
 
 

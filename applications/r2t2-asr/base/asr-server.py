@@ -1326,7 +1326,8 @@ async def _run_speaker(fn, *args):
 
 
 async def embed_groups(audio: np.ndarray, groups: dict[str, list[tuple[float, float]]],
-                       cap_s: float = EMBED_CAP_S) -> dict[str, tuple[np.ndarray | None, float]]:
+                       cap_s: float = EMBED_CAP_S, live: bool = False,
+                       ) -> dict[str, tuple[np.ndarray | None, float]]:
     """(voiceprint, seconds of speech) per group of (start, end) spans of `audio`.
 
     Only the speech used goes to the sidecar, longest spans first, at most `cap_s` per group."""
@@ -1351,7 +1352,8 @@ async def embed_groups(audio: np.ndarray, groups: dict[str, list[tuple[float, fl
     try:
         await _run_speaker(_write_wav, path, np.concatenate(pieces))
         async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0)) as c:
-            r = await c.post(f"{DIARIZER_URL}/v1/embed", json={"path": str(path), "groups": layout})
+            r = await c.post(f"{DIARIZER_URL}/v1/embed",
+                             json={"path": str(path), "groups": layout, "live": live})
         r.raise_for_status()
         vectors = r.json()["embeddings"]
     finally:
@@ -1393,7 +1395,7 @@ async def identify_utterance(audio: np.ndarray, gallery: speaker_id.Gallery,
     seconds = sum(e - s for s, e in spans)
     vector = None
     if spans and (gallery.count or return_embedding):
-        vector = (await embed_groups(audio, {"u": spans}, UTTERANCE_EMBED_CAP_S))["u"][0]
+        vector = (await embed_groups(audio, {"u": spans}, UTTERANCE_EMBED_CAP_S, live=True))["u"][0]
     return speaker_result(vector, seconds, gallery, return_embedding)
 
 
@@ -2168,6 +2170,7 @@ async def _realtime_session(ws: WebSocket) -> None:
             result = await asyncio.wait_for(
                 identify_utterance(state["utterance"], gallery, return_embedding), SPEAKER_TIMEOUT_S)
         except asyncio.TimeoutError:
+            log.warning("x_speaker timed out: %.1f s of audio", len(state["utterance"]) / SR)
             result = speaker_id.unavailable("timeout")
         except Exception:
             log.exception("speaker identification failed")
