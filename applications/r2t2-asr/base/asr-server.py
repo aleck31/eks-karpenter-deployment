@@ -1272,14 +1272,15 @@ DIARIZER_URL = os.getenv("DIARIZER_URL", "")
 # Volume shared with the sidecar: the decoded upload is written here once and read by path.
 DIARIZER_SHARED_DIR = Path(os.getenv("DIARIZER_SHARED_DIR", "/shared-audio"))
 DIARIZER_MAX_SPEAKERS = 8  # output channels of Nemotron 3 Diarization
-UNKNOWN_SPEAKER = -1  # the sidecar's label for speech that matched none of the 8 speakers
-# With all 8 used, speech this long outside every turn is an extra speaker: on AliMeeting joined
-# to 9-12 speakers, the 8 found ones never left 1 s uncovered.
+UNKNOWN_SPEAKER = -1  # the sidecar's label for speech that matched no speaker
+# With all 8 used, speech this long outside every turn belongs to nobody found: on AliMeeting joined
+# to 9-12 speakers, the 8 with a channel never left 1 s uncovered. The sidecar has placed the rest.
 UNCOVERED_UNKNOWN_S = 1.0
 UNCOVERED_PAUSE_S = 0.5  # a longer pause ends a run of uncovered words (the VAD's own cut)
 SPEAKER_LIMIT_WARNING = {
     "code": "speaker_limit_reached",
-    "message": f"Speaker limit ({DIARIZER_MAX_SPEAKERS}) reached; unmatched speech is labelled \"unknown\"."}
+    "message": f"Speaker limit ({DIARIZER_MAX_SPEAKERS}) reached; further speakers are told apart by voice, "
+               "unmatched speech is labelled \"unknown\"."}
 
 
 def _write_wav(path: Path, audio: np.ndarray) -> None:
@@ -1292,9 +1293,10 @@ def _write_wav(path: Path, audio: np.ndarray) -> None:
             w.writeframes(_to_int16(audio[i:i + SR * 60]).tobytes())
 
 
-async def diarize(audio: np.ndarray, max_speakers: int | None) -> tuple[list[tuple[float, float, int]], bool]:
-    """Speaker turns [(start, end, speaker)] from the sidecar, speakers in order of first speech,
-    and whether all 8 speakers were used (then some turns may be UNKNOWN_SPEAKER)."""
+async def diarize(audio: np.ndarray, max_speakers: int | None,
+                  spans: list[tuple[float, float]]) -> tuple[list[tuple[float, float, int]], bool]:
+    """Speaker turns [(start, end, speaker)] from the sidecar and whether all 8 of its channels were
+    used (then there may be more speakers, and turns may be UNKNOWN_SPEAKER). `spans` is the speech."""
     import httpx
 
     path = DIARIZER_SHARED_DIR / f"{uuid.uuid4().hex}.wav"
@@ -1302,7 +1304,7 @@ async def diarize(audio: np.ndarray, max_speakers: int | None) -> tuple[list[tup
         await _run(_write_wav, path, audio)
         async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0)) as c:
             r = await c.post(f"{DIARIZER_URL}/v1/diarize",
-                             json={"path": str(path), "max_speakers": max_speakers})
+                             json={"path": str(path), "max_speakers": max_speakers, "spans": spans})
         r.raise_for_status()
         body = r.json()
         return [tuple(t) for t in body["turns"]], bool(body.get("speaker_limit_reached"))
@@ -1606,12 +1608,12 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
         return _error_response(ApiError("Could not decode the uploaded audio.",
                                         "invalid_audio", "file"))
     duration = len(audio) / SR
-    # Diarization reads the whole recording on CPU in the sidecar; it runs while
-    # recognition and alignment run here.
-    speakers_task = asyncio.ensure_future(diarize(audio, max_speakers)) if diarized else None
     policy = _tuned_policy(x_policy, FILE_POLICY)
     step_ms = int(x_step_ms) if ALLOW_TUNING and x_step_ms else FILE_STEP_MS
     spans = await _run(_vad.speech_spans, audio)
+    # Diarization reads the whole recording on CPU in the sidecar; it runs while
+    # recognition and alignment run here.
+    speakers_task = asyncio.ensure_future(diarize(audio, max_speakers, spans)) if diarized else None
     ranges = segment_bounds(duration, spans, policy)
     lang = _language(language)
     async def one(a: int, b: int):

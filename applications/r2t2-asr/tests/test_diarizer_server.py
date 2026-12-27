@@ -35,18 +35,36 @@ def test_cap_speakers_folds_the_quietest_channel_into_the_likeliest_kept_one(ds)
 def test_solo_windows_skip_overlap_and_short_pieces(ds):
     turns = [(0.0, 7.0, 0), (6.0, 8.0, 1), (10.0, 11.0, 2)]
     # speaker 0 alone 0-6 s -> two 3 s windows; 1 alone 7-8 s and 2's 1 s turn are too short
-    assert ds.solo_windows(turns) == [(0.0, 3.0, 0), (3.0, 6.0, 0)]
+    assert ds.solo_windows(turns) == [(((0.0, 3.0),), 0), (((3.0, 6.0),), 0)]
 
 
-def test_split_slots_moves_a_second_voice_to_unknown(ds):
-    turns = [(0.0, 12.0, 0), (20.0, 23.0, 1)]
-    win = [(0.0, 3.0, 0), (3.0, 6.0, 0), (6.0, 9.0, 0), (9.0, 12.0, 0), (20.0, 23.0, 1)]
-    a, b = np.eye(192)[0], np.eye(192)[1]
-    emb = np.stack([a, a, b, a, b])  # window 6-9 s on speaker 0 is another voice
-    out = ds.split_slots(turns, win, emb)
-    assert out == [(0.0, 6.0, 0), (6.0, 9.0, ds.UNKNOWN), (9.0, 12.0, 0), (20.0, 23.0, 1)]
-    same = np.stack([a, a, a, a, b])
-    assert ds.split_slots(turns, win, same) == turns
+def test_uncovered_speech_is_joined_over_short_pauses(ds):
+    spans = [(0.0, 10.6), (10.8, 11.2), (11.4, 12.0), (20.0, 20.6)]  # the last run is under 1 s
+    assert ds.uncovered_windows([(0.0, 10.0, 0)], spans) == [(((10.0, 10.6), (10.8, 11.2), (11.4, 12.0)), None)]
+
+
+def _check(ds, turns, spans, voice_at):
+    """The all-channels-used check with a stand-in voiceprint: one axis per voice."""
+    windows = ds.solo_windows(turns) + ds.uncovered_windows(turns, spans)
+    vectors = np.stack([np.eye(192)[voice_at(pieces[0][0])] for pieces, _ in windows])
+    return ds.relabel(turns, windows, ds.window_speakers(windows, vectors))
+
+
+def test_extra_voices_get_their_own_speaker_and_misplaced_ones_go_back(ds):
+    turns = [(0.0, 90.0, 0), (90.0, 120.0, 1)]
+    # channel 0 holds a second voice from 54 s; 117-120 s on channel 1 is channel 0's voice;
+    # 3 s outside every turn sound like nobody
+    out = _check(ds, turns, [(0.0, 123.0)], lambda t: 2 if 54 <= t < 90 else 3 if t >= 120 else 0 if t < 54 or t >= 117 else 1)
+
+    def at(t):
+        return {s for b, e, s in out if b <= t < e}
+
+    assert [at(t) for t in (10, 60, 100, 118, 121)] == [{0}, {8}, {1}, {0}, {ds.UNKNOWN}]
+
+
+def test_the_check_leaves_consistent_channels_alone(ds):
+    turns = [(0.0, 90.0, 0), (90.0, 120.0, 1)]
+    assert _check(ds, turns, [(0.0, 120.0)], lambda t: int(t >= 90)) == turns
 
 
 def test_live_embedding_does_not_wait_behind_a_batch(ds, tmp_path, monkeypatch):

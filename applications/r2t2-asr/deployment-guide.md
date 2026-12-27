@@ -38,7 +38,7 @@ applications/r2t2-asr/
                       ├ POST /v1/audio/alignments ── Qwen3-ForcedAligner（同进程，GPU）
                       ├ verbose_json / srt / vtt 识别后再对齐一遍，切成字幕粒度
                       └ diarized_json 同时调用 diarizer 容器（同 Pod，127.0.0.1:8010，CPU）
-                          Nemotron 3 Diarization，结果按词分配说话人；8 个通道用满时 CAM++ 核对声纹
+                          Nemotron 3 Diarization，结果按词分配说话人；8 个通道用满时按声纹分出更多人
                           说话人识别（speaker_id.py）：同一 sidecar 用 ReDimNet2 B3 提取声纹，不保存
 ```
 
@@ -166,8 +166,16 @@ FLEURS 英文参考文本与实际读法有出入（如写 `nineteen` 读 `19`�
 | 归属错误 | 1.82% | 1.43% | 2.28% |
 | 说话人混淆（DER 分项） | 0.55% | 0.38% | 0.44% |
 
-同条件下 DiariZen（large-s80-md-v2，GPU）为 2.64% / 1.70% / 2.81%，故选用 Nemotron。总人数超过 8 时
-（实测 3.6 小时、多于 8 人的拼接录音），后出现的人沿用已有标签，归属错误明显上升。
+同条件下 DiariZen（large-s80-md-v2，GPU）为 2.64% / 1.70% / 2.81%，故选用 Nemotron。
+
+总人数超过 8 时，8 个通道用满后按声纹再聚类。AliMeeting 拼接的 9–12 人录音（4 场，按词归属）：
+
+| | 归属正确 | 记到别人 | `unknown` |
+|---|---|---|---|
+| 全部语音 | 93.4% | 5.9% | 0.7% |
+| 超出 8 人部分 | 81.0% | 17.6% | 1.4% |
+
+阈值只在这些拼接录音上标定过（`diarizer-server.py` 中的常量）。
 
 ## 许可
 

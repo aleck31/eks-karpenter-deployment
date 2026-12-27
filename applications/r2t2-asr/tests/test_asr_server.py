@@ -969,8 +969,8 @@ def test_http_diarized_json_is_openai_shape(server, monkeypatch):
     audio = _two_segment_upload(server, monkeypatch)
     seen = {}
 
-    async def fake_diarize(a, max_speakers):
-        seen["max_speakers"] = max_speakers
+    async def fake_diarize(a, max_speakers, spans):
+        seen["max_speakers"], seen["spans"] = max_speakers, spans
         return [(0.0, 2.4, 3), (2.6, 5.0, 1)], False  # sidecar channels need not start at 0
 
     monkeypatch.setattr(server, "DIARIZER_URL", "http://diarizer")
@@ -986,7 +986,7 @@ def test_http_diarized_json_is_openai_shape(server, monkeypatch):
     assert all(s["type"] == "transcript.text.segment" and s["id"] == f"seg_{i}" for i, s in enumerate(segs))
     assert [(s["text"], s["speaker"]) for s in segs] == [
         ("第一句。", "A"), ("第二句。", "A"), ("Hello world.", "B"), ("Bye.", "B")]
-    assert seen["max_speakers"] == 2
+    assert seen == {"max_speakers": 2, "spans": [(0.0, 2.0), (3.0, 5.0)]}
 
 
 def test_http_diarized_json_errors(server, monkeypatch):
@@ -1036,7 +1036,7 @@ def test_http_diarized_json_identifies_each_speaker_but_not_unknown(server, monk
     audio = _two_segment_upload(server, monkeypatch)
     _fake_embed(server, monkeypatch, {"3": _voice(1, 0), "1": _voice(0, 1)})
 
-    async def fake_diarize(a, max_speakers):
+    async def fake_diarize(a, max_speakers, spans):
         return [(0.0, 2.4, 3), (2.6, 4.0, 1), (4.0, 5.0, server.UNKNOWN_SPEAKER)], True
 
     monkeypatch.setattr(server, "diarize", fake_diarize)
@@ -1061,7 +1061,7 @@ def test_http_identification_problems_never_fail_the_transcription(server, monke
     audio = _two_segment_upload(server, monkeypatch)
     _fake_embed(server, monkeypatch, {})
 
-    async def fake_diarize(a, max_speakers):
+    async def fake_diarize(a, max_speakers, spans):
         return [(0.0, 5.0, 0)], False
 
     async def broken(*a, **k):
@@ -1083,7 +1083,7 @@ def test_http_accepts_candidates_over_a_megabyte(server, monkeypatch):
     audio = _two_segment_upload(server, monkeypatch)
     _fake_embed(server, monkeypatch, {"0": _voice(1)})
 
-    async def fake_diarize(a, max_speakers):
+    async def fake_diarize(a, max_speakers, spans):
         return [(0.0, 5.0, 0)], False
 
     monkeypatch.setattr(server, "diarize", fake_diarize)
