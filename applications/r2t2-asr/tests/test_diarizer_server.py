@@ -62,6 +62,20 @@ def test_extra_voices_get_their_own_speaker_and_misplaced_ones_go_back(ds):
     assert [at(t) for t in (10, 60, 100, 118, 121)] == [{0}, {8}, {1}, {0}, {ds.UNKNOWN}]
 
 
+def test_fragments_too_short_to_embed_follow_their_channel(ds):
+    # From 100 s channel 0 holds another voice, first as 0.3 s turns, one of them over channel 1's.
+    turns = [(0.0, 60.0, 0), (60.0, 90.0, 1), (100.0, 100.3, 0), (100.5, 101.0, 1), (100.6, 100.9, 0),
+             (101.2, 141.2, 0), (200.0, 203.0, 0), (203.5, 203.8, 0), (300.0, 300.3, 0)]
+    out = _check(ds, turns, [(0.0, 90.0), (100.0, 141.2), (200.0, 203.0)],
+                 lambda t: 0 if t < 60 else 1 if t < 90 else 3 if t >= 200 else 2)
+
+    def at(t):
+        return {s for b, e, s in out if b <= t < e}
+
+    # the voice at 200 s matches nobody, and the fragment beside it does not inherit that
+    assert [at(t) for t in (100.1, 100.7, 120, 201, 203.6, 300.1)] == [{8}, {8, 1}, {8}, {ds.UNKNOWN}, {0}, {0}]
+
+
 def test_the_check_leaves_consistent_channels_alone(ds):
     turns = [(0.0, 90.0, 0), (90.0, 120.0, 1)]
     assert _check(ds, turns, [(0.0, 120.0)], lambda t: int(t >= 90)) == turns

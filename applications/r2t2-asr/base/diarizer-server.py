@@ -13,7 +13,8 @@ The model has 8 output channels. When all 8 are used there may be more people: a
 several voices, and someone without a channel is missing from the turns. Each channel's solo speech
 and the speech outside every turn are then embedded with ReDimNet2 B3 and clustered over the whole
 file: a channel keeps its main voice, other voices go to the speaker they sound like or get a new
-number (8, 9, ...), and what matches nobody is -1 (unknown).
+number (8, 9, ...), and what matches nobody is -1 (unknown). Channel speech too short or overlapped to
+be embedded follows the channel's nearest embedded speech.
 
 /v1/embed returns speaker-identification voiceprints (ReDimNet2 B3) for spans of a recording.
 Live utterances and file batches each have their own thread: neither waits behind a long file
@@ -21,6 +22,7 @@ being diarized, and a live one not behind a batch. Matching and thresholds are t
 """
 
 import asyncio
+import bisect
 import logging
 import math
 import os
@@ -62,6 +64,7 @@ SPLIT_TAU = 0.6       # average-linkage cut within a channel, cosine distance
 POOL_TAU = 0.5        # and across what is left over; 0.55 merged two similar voices on a 12-speaker mix
 SAME_SIM = 0.6        # this similar to a speaker's voice is that speaker
 NEW_SPEAKER_S = 30.0  # speech a speaker without a channel needs
+FOLLOW_S = 60.0       # how far a channel's embedded speech speaks for its fragments
 # Speaker model: ReDimNet2 code and weights, fetched and hash-checked by the initContainer.
 # speaker_id.MODEL_ID in the ASR server names this model and preprocessing.
 SPEAKER_DIR = Path(os.getenv("SPEAKER_MODEL_DIR", "/models/redimnet2"))
@@ -313,11 +316,39 @@ def window_speakers(windows: list[tuple[tuple, int | None]], vectors: np.ndarray
 
 def relabel(turns: list[tuple[float, float, int]], windows: list[tuple[tuple, int | None]],
             speakers: np.ndarray) -> list[tuple[float, float, int]]:
-    """Turns with every window whose speaker changed carved out and added under its new one."""
-    moved = [(b, e, int(spk)) for (pieces, channel), spk in zip(windows, speakers)
-             if channel is None or spk != channel for b, e in pieces]
-    holes = [(b, e) for b, e, _ in moved]
-    kept = [(x, y, s) for b, e, s in turns for x, y in _subtract([(b, e)], holes)]
+    """Turns with each window's speaker applied. The model can emit a channel as a string of 0.1 s
+    turns, none long enough for a window: they take the speaker of the channel's nearest window, or
+    they would alternate with it word by word."""
+    moved: list[tuple[float, float, int]] = []
+    holes: dict[int, list] = {}  # per channel: a fragment may overlap another channel's turn
+    judged: dict[int, list] = {}
+    for (pieces, channel), spk in zip(windows, speakers):
+        spk = int(spk)
+        if channel is None or spk != channel:
+            moved += [(b, e, spk) for b, e in pieces]
+        if channel is not None:
+            judged.setdefault(channel, []).extend((b, e, spk) for b, e in pieces)
+            if spk != channel:
+                holes.setdefault(channel, []).extend(pieces)
+    for channel, near in judged.items():
+        near.sort()
+        starts, ends = [w[0] for w in near], [w[1] for w in near]
+        named = [w for w in near if w[2] != UNKNOWN]  # "nobody" is not something to inherit
+        named_starts = [w[0] for w in named]
+        for b, e, s in turns:
+            if s != channel:
+                continue
+            x = b
+            for wb, we, _ in near[bisect.bisect_right(ends, b):bisect.bisect_left(starts, e)] + [(e, e, 0)]:
+                if wb > x:  # (x, wb) is in no window
+                    k = bisect.bisect_left(named_starts, wb)
+                    gap, spk = min(((max(p - wb, x - q, 0.0), v) for p, q, v in named[max(0, k - 1):k + 1]),
+                                   default=(0.0, channel))
+                    if spk != channel and gap <= FOLLOW_S:
+                        moved.append((x, wb, spk))
+                        holes.setdefault(channel, []).append((x, wb))
+                x = max(x, we)
+    kept = [(x, y, s) for b, e, s in turns for x, y in _subtract([(b, e)], holes.get(s, []))]
     return sorted(kept + moved)
 
 
