@@ -12,6 +12,7 @@ or locally:
         --with soundfile --with zhconv==1.4.3 --with pytest pytest applications/r2t2-asr/tests -q
 """
 
+import asyncio
 import base64
 import importlib.util
 import io
@@ -982,7 +983,7 @@ def test_http_diarized_json_is_openai_shape(server, monkeypatch):
     audio = _two_segment_upload(server, monkeypatch)
     seen = {}
 
-    async def fake_diarize(a, max_speakers, spans):
+    async def fake_diarize(a, max_speakers, spans, job):
         seen["max_speakers"], seen["spans"] = max_speakers, spans
         return [(0.0, 2.4, 3), (2.6, 5.0, 1)], False  # sidecar channels need not start at 0
 
@@ -1000,6 +1001,63 @@ def test_http_diarized_json_is_openai_shape(server, monkeypatch):
     assert [(s["text"], s["speaker"]) for s in segs] == [
         ("第一句。", "A"), ("第二句。", "A"), ("Hello world.", "B"), ("Bye.", "B")]
     assert seen == {"max_speakers": 2, "spans": [(0.0, 2.0), (3.0, 5.0)]}
+
+
+def _events(response):
+    return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
+
+
+def test_http_diarized_json_stream_sends_keepalives_then_the_openai_events(server, monkeypatch):
+    audio = _two_segment_upload(server, monkeypatch)
+
+    async def slow_diarize(a, max_speakers, spans, job):
+        await asyncio.sleep(0.3)
+        return [(0.0, 2.4, 0), (2.6, 5.0, 1)], False
+
+    monkeypatch.setattr(server, "DIARIZER_URL", "http://diarizer")
+    monkeypatch.setattr(server, "diarize", slow_diarize)
+    monkeypatch.setattr(server, "KEEPALIVE_S", 0.05)
+    with TestClient(server.app) as c:
+        server._vad = FakeVad(spans=[(0.0, 2.0), (3.0, 5.0)])
+        server._aligner = FakeAligner()
+        r = _diarized(c, audio, stream="true")
+        with_progress = _diarized(c, audio, stream="true", stream_progress="true")
+        plain = _diarized(c, audio).json()
+        misused = _diarized(c, audio, stream_progress="true")
+    assert r.status_code == 200 and r.text.startswith(": ping\n\n") and r.text.count(": ping") > 2
+    events = _events(r)
+    assert [e["type"] for e in events] == ["transcript.text.delta", "transcript.text.segment"] * 4 + [
+        "transcript.text.done"]  # nothing outside OpenAI's events unless asked for
+    assert events[1:-1:2] == plain["segments"] and events[0]["segment_id"] == "seg_0"
+    assert plain["text"] == "".join(e["delta"] for e in events[:-1:2])
+    assert events[-1] == {**plain, "type": "transcript.text.done"}  # the last event is the whole response
+    stages = [e["stage"] for e in _events(with_progress) if e["type"] == "x_progress"]
+    assert stages[0] == "preparing" and "diarizing" in stages  # no sidecar here: the stage alone
+    assert misused.status_code == 400 and misused.json()["error"]["param"] == "stream_progress"
+
+
+def test_http_diarized_json_stream_answers_before_it_decodes(server, monkeypatch):
+    monkeypatch.setattr(server, "DIARIZER_URL", "http://diarizer")
+    with TestClient(server.app) as c:
+        files = {"file": ("a.wav", b"not audio", "audio/wav")}
+        streamed = c.post("/v1/audio/transcriptions",
+                          data={"response_format": "diarized_json", "stream": "true"}, files=files)
+        plain = c.post("/v1/audio/transcriptions", data={"response_format": "diarized_json"}, files=files)
+    assert plain.status_code == 400 and streamed.status_code == 200
+    assert streamed.text.startswith(": ping")
+    assert _events(streamed) == [{"type": "error", "error": plain.json()["error"]}]
+
+
+def test_http_diarized_json_stream_reports_a_failure_as_an_event(server, monkeypatch):
+    async def broken(a, max_speakers, spans, job):
+        raise RuntimeError("sidecar down")
+
+    monkeypatch.setattr(server, "DIARIZER_URL", "http://diarizer")
+    monkeypatch.setattr(server, "diarize", broken)
+    with TestClient(server.app) as c:
+        r = _diarized(c, tone(1.0), stream="true")
+    assert r.status_code == 200
+    assert _events(r)[-1]["type"] == "error" and _events(r)[-1]["error"]["code"] == "diarization_failed"
 
 
 def test_http_diarized_json_errors(server, monkeypatch):
@@ -1049,7 +1107,7 @@ def test_http_diarized_json_identifies_each_speaker_but_not_unknown(server, monk
     audio = _two_segment_upload(server, monkeypatch)
     _fake_embed(server, monkeypatch, {"3": _voice(1, 0), "1": _voice(0, 1)})
 
-    async def fake_diarize(a, max_speakers, spans):
+    async def fake_diarize(a, max_speakers, spans, job):
         return [(0.0, 2.4, 3), (2.6, 4.0, 1), (4.0, 5.0, server.UNKNOWN_SPEAKER)], True
 
     monkeypatch.setattr(server, "diarize", fake_diarize)
@@ -1074,7 +1132,7 @@ def test_http_identification_problems_never_fail_the_transcription(server, monke
     audio = _two_segment_upload(server, monkeypatch)
     _fake_embed(server, monkeypatch, {})
 
-    async def fake_diarize(a, max_speakers, spans):
+    async def fake_diarize(a, max_speakers, spans, job):
         return [(0.0, 5.0, 0)], False
 
     async def broken(*a, **k):
@@ -1096,7 +1154,7 @@ def test_http_accepts_candidates_over_a_megabyte(server, monkeypatch):
     audio = _two_segment_upload(server, monkeypatch)
     _fake_embed(server, monkeypatch, {"0": _voice(1)})
 
-    async def fake_diarize(a, max_speakers, spans):
+    async def fake_diarize(a, max_speakers, spans, job):
         return [(0.0, 5.0, 0)], False
 
     monkeypatch.setattr(server, "diarize", fake_diarize)

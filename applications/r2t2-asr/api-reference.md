@@ -51,7 +51,8 @@ multipart/form-data：
 | `language` | ISO-639-1/3 代码：`zh`、`en`（及 `cmn`、`zh-cn` 等）；不填自动识别 |
 | `prompt` | 上下文提示，传给模型 |
 | `response_format` | `json`（默认）、`text`、`verbose_json`、`srt`、`vtt`、`diarized_json` |
-| `stream` | `true` 时以 SSE 返回 `transcript.text.delta` / `transcript.text.done`（仅 `json`、`text`） |
+| `stream` | `true` 时以 SSE 返回（`json`、`text`、`diarized_json`）；`diarized_json` 见[流式返回](#流式返回stream) |
+| `stream_progress` | 扩展，仅 `stream` + `diarized_json`。`true` 时加发进度事件 |
 | `temperature` | 接受并忽略（贪心解码） |
 | `timestamp_granularities[]` | `segment`（默认）、`word`，可同时给；仅 `verbose_json`。`word` 时返回 `words` |
 | `chunking_strategy` | 接受并忽略：上传总是在停顿处切段识别 |
@@ -129,7 +130,46 @@ multipart/form-data：
 - 两人同时说话时只有一份文字稿，较轻的一方通常识别不出来，因而也无法归属。
 - 耗时：说话人分离在 CPU 上与识别并行，总耗时约为二者中较长的一个；实测 64 分钟录音 100 秒，75 分钟 104 秒。
   8 个通道用满时声纹聚类另加时间：实测 39 分钟录音 27 秒，2 小时左右 80–100 秒。
-- 不支持 `stream`；部署未启用说话人分离时返回 400 `unsupported_value`。
+- 部署未启用说话人分离时返回 400 `unsupported_value`。
+
+#### 流式返回（stream）
+
+长录音请用 `stream=true`。非流式请求在处理完之前不回任何字节（2 小时录音约 6 分钟，排队时更久），链路上的代理或网关可能在约 5 分钟空闲后掐断连接。
+
+```
+: ping
+
+data: {"type": "transcript.text.delta", "delta": "……", "segment_id": "seg_0"}
+
+data: {"type": "transcript.text.segment", "id": "seg_0", "start": 1.36, "end": 5.44, "text": "……", "speaker": "A"}
+
+…
+
+data: {"type": "transcript.text.done", "task": "transcribe", "text": "……", "segments": […], "usage": {…}, …}
+```
+
+- 收完上传并通过参数校验后立即返回响应头，解码、排队、识别、分离期间每 10 秒发一行 SSE 注释 `: ping`，标准 SSE 客户端会忽略它。
+- 事件类型与 OpenAI 一致。说话人要读完整个文件才能确定，所以全部段落在最后一起发出，不是边识别边发。
+- `transcript.text.done` 带完整的非流式响应（含 `segments`、`warnings`、`speakers` 等），只读这一个事件即可。除 `text`、`usage` 外的字段是扩展。
+- 参数错误仍是 400。响应头发出后的失败（包括音频无法解码）以 `{"type": "error", "error": {…}}` 事件给出，`error` 与非流式错误体相同，HTTP 状态是 200。
+- 客户端断开后服务端停止识别；已在做的说话人分离会做完。
+
+`stream_progress=true` 时每 10 秒另发一个 `x_progress` 事件（OpenAI 没有这个类型，默认不发）：
+
+```json
+{"type": "x_progress", "stage": "diarizing", "completed": 120, "total": 281}
+```
+
+| `stage` | 含义 | `completed` / `total` |
+|---|---|---|
+| `preparing` | 解码、语音检测，音频正在交给说话人分离 | 无 |
+| `queued` | 前面有别的录音在做说话人分离 | 无 |
+| `diarizing` | 说话人分离 | 处理过的音频块（开头提特征时没有） |
+| `matching_voices` | 超过 8 人时按声纹聚类 | 提取过声纹的窗口 |
+| `transcribing` | 分离已完成，识别还在进行 | 识别完的段 |
+| `finishing` | 对齐、断句、声纹结果 | 无 |
+
+计数只在各自阶段内有效，阶段之间不能换算成总百分比。
 
 **与 OpenAI 规范的差异**（只在 8 个通道用满时出现）：
 

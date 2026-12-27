@@ -108,3 +108,12 @@ def test_live_embedding_does_not_wait_behind_a_batch(ds, tmp_path, monkeypatch):
 
     live, batch = asyncio.run(run())
     assert live == {"embeddings": {"u": [1.0]}} and batch == {"embeddings": {"file": [1.0]}}
+
+
+def test_progress_is_of_the_file_being_diarized(ds, tmp_path, monkeypatch):
+    job = {"path": str(tmp_path.resolve() / "a.wav"), "stage": "diarizing", "completed": 3, "total": 9}
+    monkeypatch.setattr(ds, "_job", job)
+    assert asyncio.run(ds.progress(str(tmp_path / "a.wav"))) == {"stage": "diarizing", "completed": 3, "total": 9}
+    assert asyncio.run(ds.progress(str(tmp_path / "b.wav"))) == {"stage": "queued"}
+    monkeypatch.setattr(ds, "_job", {"stage": "diarizing", "completed": 0, "total": 1})  # idle after the warm-up
+    assert asyncio.run(ds.progress(str(tmp_path / "b.wav"))) == {"stage": "preparing"}

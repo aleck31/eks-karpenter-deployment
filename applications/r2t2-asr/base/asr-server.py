@@ -1279,6 +1279,9 @@ DIARIZER_URL = os.getenv("DIARIZER_URL", "")
 # Volume shared with the sidecar: the decoded upload is written here once and read by path.
 DIARIZER_SHARED_DIR = Path(os.getenv("DIARIZER_SHARED_DIR", "/shared-audio"))
 DIARIZER_MAX_SPEAKERS = 8  # output channels of Nemotron 3 Diarization
+# A streamed diarized_json sends something this often: some clients' networks drop a silent connection
+# after about 5 minutes, and a 2 h file takes 6.
+KEEPALIVE_S = 10
 UNKNOWN_SPEAKER = -1  # the sidecar's label for speech that matched no speaker
 # With all 8 used, speech this long outside every turn belongs to nobody found: on AliMeeting joined
 # to 9-12 speakers, the 8 with a channel never left 1 s uncovered. The sidecar has placed the rest.
@@ -1300,13 +1303,15 @@ def _write_wav(path: Path, audio: np.ndarray) -> None:
             w.writeframes(_to_int16(audio[i:i + SR * 60]).tobytes())
 
 
-async def diarize(audio: np.ndarray, max_speakers: int | None,
-                  spans: list[tuple[float, float]]) -> tuple[list[tuple[float, float, int]], bool]:
+async def diarize(audio: np.ndarray, max_speakers: int | None, spans: list[tuple[float, float]],
+                  job: dict) -> tuple[list[tuple[float, float, int]], bool]:
     """Speaker turns [(start, end, speaker)] from the sidecar and whether all 8 of its channels were
-    used (then there may be more speakers, and turns may be UNKNOWN_SPEAKER). `spans` is the speech."""
+    used (then there may be more speakers, and turns may be UNKNOWN_SPEAKER). `spans` is the speech;
+    `job` receives the file's path, which the sidecar reports progress by."""
     import httpx
 
     path = DIARIZER_SHARED_DIR / f"{uuid.uuid4().hex}.wav"
+    job["path"] = str(path)
     try:
         await _run(_write_wav, path, audio)
         async with httpx.AsyncClient(timeout=httpx.Timeout(None, connect=10.0)) as c:
@@ -1523,6 +1528,60 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
+async def file_progress(job: dict) -> dict:
+    """What a diarized_json request is waiting for: speaker separation first, as it takes longest."""
+    import httpx
+
+    if "speakers" not in job:
+        return {"stage": "preparing"}
+    if not job["speakers"].done():
+        try:
+            async with httpx.AsyncClient(timeout=2.0) as c:
+                r = await c.get(f"{DIARIZER_URL}/v1/progress", params={"path": job.get("path", "")})
+            r.raise_for_status()
+            return r.json()
+        except Exception:
+            return {"stage": "diarizing"}
+    done = sum(t.done() for t in job["tasks"])
+    if done < len(job["tasks"]):
+        return {"stage": "transcribing", "completed": done, "total": len(job["tasks"])}
+    return {"stage": "finishing"}
+
+
+async def diarized_events(work: asyncio.Task, job: dict, progress: bool):
+    """SSE for a diarized_json upload. Speakers are known only once the whole file is read, so the
+    segments arrive together at the end; until then a comment every KEEPALIVE_S (and, when asked,
+    an x_progress event) keeps the connection from looking dead. `work` returns the body of the
+    plain response, or the JSONResponse of an error, and records its own tasks in `job`."""
+    try:
+        while not work.done():
+            yield ": ping\n\n"
+            if progress:
+                yield _sse({"type": "x_progress", **await file_progress(job)})
+            await asyncio.wait({work}, timeout=KEEPALIVE_S)
+        try:
+            body = work.result()
+        except Exception:
+            log.exception("streamed transcription failed")
+            body = _error_response(ApiError("Transcription failed.", "internal_error",
+                                            kind="server_error", status=500))
+        if isinstance(body, JSONResponse):
+            yield _sse({"type": "error", "error": json.loads(body.body)["error"]})
+            return
+        previous = ""
+        for s in body["segments"]:
+            space = " " if previous and not (_is_cjk(previous[-1]) or _is_cjk(s["text"][0])) else ""
+            previous = s["text"]
+            yield _sse({"type": "transcript.text.delta", "delta": space + previous, "segment_id": s["id"]})
+            yield _sse(s)
+        # The whole plain response, segments included, for clients that only read this event.
+        yield _sse({**body, "type": "transcript.text.done"})
+    finally:
+        for t in (work, job.get("speakers"), *job.get("tasks", [])):
+            if t is not None:
+                t.cancel()
+
+
 class _LargeFormRoute(APIRoute):
     """Form fields up to SPEAKER_FORM_LIMIT: speaker_candidates can pass Starlette's 1 MB."""
 
@@ -1549,6 +1608,7 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
                              None, alias="known_speaker_references[]"),
                          max_speakers: int | None = Form(None),
                          speaker_candidates: str = Form(""), speaker_embeddings: bool = Form(False),
+                         stream_progress: bool = Form(False),
                          x_policy: str = Form(""), x_step_ms: str = Form("")):
     """OpenAI /v1/audio/transcriptions.
 
@@ -1557,8 +1617,8 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
     verbose_json / srt / vtt segments are sentences, and
     timestamp_granularities[]=word adds `words`. diarized_json adds a speaker
     to every segment; `chunking_strategy` is accepted and ignored (uploads are
-    always cut at pauses), `max_speakers`, `speaker_candidates` and
-    `speaker_embeddings` are extensions. `x_*` fields are tuning knobs honoured
+    always cut at pauses), `max_speakers`, `speaker_candidates`,
+    `speaker_embeddings` and `stream_progress` are extensions. `x_*` fields are tuning knobs honoured
     only with ASR_ALLOW_TUNING=1.
     """
     if not (_ready and _alive()):
@@ -1592,10 +1652,14 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
             gallery = speaker_id.parse_candidates(json.loads(speaker_candidates))
         except ValueError:
             gallery = speaker_id.Gallery(error="invalid_candidates")
-    if stream and response_format not in ("json", "text"):
+    if stream and response_format not in ("json", "text", "diarized_json"):
         return _error_response(ApiError(
-            "stream is only supported with response_format json or text",
+            "stream is only supported with response_format json, text or diarized_json",
             "invalid_value", "stream"))
+    if stream_progress and not (stream and diarized):
+        return _error_response(ApiError(
+            "stream_progress needs stream=true with response_format diarized_json",
+            "invalid_value", "stream_progress"))
     granularities = set(timestamp_granularities or ["segment"])
     if timestamp_granularities is not None:
         if response_format != "verbose_json":
@@ -1610,114 +1674,124 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
         return _error_response(ApiError(
             "Word timestamps need the forced aligner, which this deployment does not load",
             "unsupported_value", "timestamp_granularities"))
-    audio = await _run(decode_upload, file.file)
-    if audio is None or len(audio) == 0:
-        return _error_response(ApiError("Could not decode the uploaded audio.",
-                                        "invalid_audio", "file"))
-    duration = len(audio) / SR
-    policy = _tuned_policy(x_policy, FILE_POLICY)
-    step_ms = int(x_step_ms) if ALLOW_TUNING and x_step_ms else FILE_STEP_MS
-    spans = await _run(_vad.speech_spans, audio)
-    # Diarization reads the whole recording on CPU in the sidecar; it runs while
-    # recognition and alignment run here.
-    speakers_task = asyncio.ensure_future(diarize(audio, max_speakers, spans)) if diarized else None
-    ranges = segment_bounds(duration, spans, policy)
-    lang = _language(language)
-    async def one(a: int, b: int):
-        async with _segment_gate:
-            return await _run(transcribe_span, _engine, audio[a:b], lang, step_ms, prompt)
+    job: dict = {}  # what a diarized upload has running, for its stream to report and cancel
 
-    tasks = [asyncio.ensure_future(one(a, b)) for a, b in ranges]
-    usage = {"type": "duration", "seconds": int(np.ceil(duration))}
+    async def transcribe():
+        audio = await _run(decode_upload, file.file)
+        if audio is None or len(audio) == 0:
+            return _error_response(ApiError("Could not decode the uploaded audio.",
+                                            "invalid_audio", "file"))
+        duration = len(audio) / SR
+        policy = _tuned_policy(x_policy, FILE_POLICY)
+        step_ms = int(x_step_ms) if ALLOW_TUNING and x_step_ms else FILE_STEP_MS
+        spans = await _run(_vad.speech_spans, audio)
+        # Diarization reads the whole recording on CPU in the sidecar; it runs while
+        # recognition and alignment run here.
+        speakers_task = asyncio.ensure_future(diarize(audio, max_speakers, spans, job)) if diarized else None
+        ranges = segment_bounds(duration, spans, policy)
+        lang = _language(language)
+        async def one(a: int, b: int):
+            async with _segment_gate:
+                return await _run(transcribe_span, _engine, audio[a:b], lang, step_ms, prompt)
 
-    if stream:
-        async def events():
-            # Segments run concurrently; deltas are released in audio order.
-            parts = []
+        tasks = [asyncio.ensure_future(one(a, b)) for a, b in ranges]
+        if diarized:
+            job.update(speakers=speakers_task, tasks=tasks)
+        usage = {"type": "duration", "seconds": int(np.ceil(duration))}
+
+        if stream and not diarized:
+            async def events():
+                # Segments run concurrently; deltas are released in audio order.
+                parts = []
+                try:
+                    for t in tasks:
+                        text, _ = await t
+                        text = to_simplified(text)
+                        if text:
+                            delta = (" " if parts and not (_is_cjk(parts[-1][-1]) or _is_cjk(text[0]))
+                                     else "") + text
+                            parts.append(text)
+                            yield _sse({"type": "transcript.text.delta", "delta": delta})
+                    yield _sse({"type": "transcript.text.done", "text": join_texts(parts),
+                                "usage": usage})
+                except EngineDead:
+                    yield _sse({"type": "error", "error": ApiError(
+                        "Transcription engine is unavailable.", "backend_unavailable",
+                        kind="server_error", status=503).body})
+                finally:
+                    for t in tasks:
+                        t.cancel()
+
+            return StreamingResponse(events(), media_type="text/event-stream")
+
+        try:
+            results = await asyncio.gather(*tasks)
+        except EngineDead:
+            if speakers_task:
+                speakers_task.cancel()
+            return _unavailable()
+        texts = [to_simplified(t) for t, _ in results]
+        text = join_texts(texts)
+        detected = next((l for _, l in results if l), None)
+        if response_format == "text":
+            return PlainTextResponse(text)
+        if response_format == "json":
+            return {"text": text, "usage": usage}
+        segments = [{"id": i, "start": round(a / SR, 2), "end": round(b / SR, 2), "text": t}
+                    for i, ((a, b), t) in enumerate(zip(ranges, texts)) if t]
+        words = None
+        if _aligner is not None:
             try:
-                for t in tasks:
-                    text, _ = await t
-                    text = to_simplified(text)
-                    if text:
-                        delta = (" " if parts and not (_is_cjk(parts[-1][-1]) or _is_cjk(text[0]))
-                                 else "") + text
-                        parts.append(text)
-                        yield _sse({"type": "transcript.text.delta", "delta": delta})
-                yield _sse({"type": "transcript.text.done", "text": join_texts(parts),
-                            "usage": usage})
-            except EngineDead:
-                yield _sse({"type": "error", "error": ApiError(
-                    "Transcription engine is unavailable.", "backend_unavailable",
-                    kind="server_error", status=503).body})
-            finally:
-                for t in tasks:
-                    t.cancel()
-
-        return StreamingResponse(events(), media_type="text/event-stream")
-
-    try:
-        results = await asyncio.gather(*tasks)
-    except EngineDead:
+                words = tidy_words(await align_words(audio, ranges, texts, [l for _, l in results]),
+                                   spans)
+            except Exception:
+                log.exception("forced alignment failed")
+                if "word" in granularities:
+                    return _error_response(ApiError(
+                        "Word alignment failed.", "alignment_failed",
+                        kind="server_error", status=500))
+        turns = None
+        limit_reached = False
         if speakers_task:
-            speakers_task.cancel()
-        return _unavailable()
-    texts = [to_simplified(t) for t, _ in results]
-    text = join_texts(texts)
-    detected = next((l for _, l in results if l), None)
-    if response_format == "text":
-        return PlainTextResponse(text)
-    if response_format == "json":
-        return {"text": text, "usage": usage}
-    segments = [{"id": i, "start": round(a / SR, 2), "end": round(b / SR, 2), "text": t}
-                for i, ((a, b), t) in enumerate(zip(ranges, texts)) if t]
-    words = None
-    if _aligner is not None:
-        try:
-            words = tidy_words(await align_words(audio, ranges, texts, [l for _, l in results]),
-                               spans)
-        except Exception:
-            log.exception("forced alignment failed")
-            if "word" in granularities:
+            try:
+                turns, limit_reached = await speakers_task
+            except Exception:
+                log.exception("diarization failed")
                 return _error_response(ApiError(
-                    "Word alignment failed.", "alignment_failed",
+                    "Speaker diarization failed.", "diarization_failed",
                     kind="server_error", status=500))
-    turns = None
-    limit_reached = False
-    if speakers_task:
-        try:
-            turns, limit_reached = await speakers_task
-        except Exception:
-            log.exception("diarization failed")
-            return _error_response(ApiError(
-                "Speaker diarization failed.", "diarization_failed",
-                kind="server_error", status=500))
+            if words is not None:
+                words = assign_speakers(words, turns, limit_reached)
         if words is not None:
-            words = assign_speakers(words, turns, limit_reached)
-    if words is not None:
-        sentences = sentence_segments(text, words, _aligner.tokenize)
-        if sentences is not None:
-            segments = sentences
-        else:
-            log.warning("sentence split did not match aligned words; keeping pause cuts")
-    if diarized:
-        # Without word times, a pause-cut segment takes the speaker covering most of it.
-        for s in segments:
-            if "speaker" not in s:
-                s["speaker"] = _segment_speaker(s["start"], s["end"], turns, limit_reached)
-        speakers = None
-        if identify:
-            speakers = await identify_speakers(audio, turns, spans, gallery, speaker_embeddings)
-        return diarized_body(text, duration, segments, usage, limit_reached, speakers, gallery.ignored)
-    if response_format in ("srt", "vtt"):
-        return PlainTextResponse(_subtitles(segments, response_format))
-    body = {"task": "transcribe", "language": (detected or "").lower() or None,
-            "duration": round(duration, 2), "text": text}
-    if "word" in granularities:
-        body["words"] = words
-    if "segment" in granularities:
-        body["segments"] = segments
-    body["usage"] = usage
-    return body
+            sentences = sentence_segments(text, words, _aligner.tokenize)
+            if sentences is not None:
+                segments = sentences
+            else:
+                log.warning("sentence split did not match aligned words; keeping pause cuts")
+        if diarized:
+            # Without word times, a pause-cut segment takes the speaker covering most of it.
+            for s in segments:
+                if "speaker" not in s:
+                    s["speaker"] = _segment_speaker(s["start"], s["end"], turns, limit_reached)
+            speakers = None
+            if identify:
+                speakers = await identify_speakers(audio, turns, spans, gallery, speaker_embeddings)
+            return diarized_body(text, duration, segments, usage, limit_reached, speakers, gallery.ignored)
+        if response_format in ("srt", "vtt"):
+            return PlainTextResponse(_subtitles(segments, response_format))
+        body = {"task": "transcribe", "language": (detected or "").lower() or None,
+                "duration": round(duration, 2), "text": text}
+        if "word" in granularities:
+            body["words"] = words
+        if "segment" in granularities:
+            body["segments"] = segments
+        body["usage"] = usage
+        return body
+
+    if not (stream and diarized):
+        return await transcribe()
+    return StreamingResponse(diarized_events(asyncio.ensure_future(transcribe()), job, stream_progress),
+                             media_type="text/event-stream")
 
 
 app.router.add_api_route("/v1/audio/transcriptions", transcriptions, methods=["POST"],

@@ -78,6 +78,8 @@ _pp = None
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diar")
 _busy = asyncio.Lock()
 _speaker = None
+# Where the recording being diarized stands: path, stage and, when countable, completed of total.
+_job: dict = {}
 _live_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk-live")
 _batch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk-batch")
 
@@ -105,8 +107,23 @@ def _load() -> None:
     for k, v in STREAMING.items():
         setattr(m.sortformer_modules, k, v)
     m._check_streaming_parameters()
+    _count_chunks(m)
     _model, _pp = m, OmegaConf.structured(PostProcessingParams())
     _diarize_file_samples(np.zeros(SR * 2, dtype=np.float32))  # warm-up
+
+
+def _count_chunks(m) -> None:
+    """forward_streaming has no progress callback: count the chunks its loader hands out."""
+    modules = m.sortformer_modules
+    loader = modules.streaming_feat_loader
+
+    def counted(*args, **kwargs):
+        total = math.ceil(kwargs["feat_seq"].shape[2] / (modules.chunk_len * modules.subsampling_factor))
+        for i, chunk in enumerate(loader(*args, **kwargs)):
+            _job.update(stage="diarizing", completed=i, total=total)
+            yield chunk
+
+    modules.streaming_feat_loader = counted
 
 
 def _load_speaker() -> None:
@@ -355,6 +372,7 @@ def relabel(turns: list[tuple[float, float, int]], windows: list[tuple[tuple, in
 def _window_vectors(read, windows) -> np.ndarray:
     out = []
     for i in range(0, len(windows), 64):  # the file is read here, a few windows at a time
+        _job.update(stage="matching_voices", completed=i, total=len(windows))
         audio = [np.concatenate([read(int(b * SR), int(e * SR)) for b, e in pieces])
                  for pieces, _ in windows[i:i + 64]]
         out += _window_pool.map(speaker_vector, audio)
@@ -464,15 +482,32 @@ async def diarize(req: DiarizeRequest):
     if SHARED_DIR not in path.parents or not path.is_file():
         return JSONResponse(status_code=400, content={"error": "path must be a file in the shared directory"})
     async with _busy:
+        if not path.is_file():  # the caller gave up while this waited
+            return JSONResponse(status_code=410, content={"error": "the file was removed while waiting"})
         t = time.monotonic()
+        _job.clear()
+        _job.update(path=str(path), stage="diarizing")
         try:
             turns, full, duration = await asyncio.get_running_loop().run_in_executor(
                 _pool, _diarize_path, path, req.max_speakers, req.spans)
         except ValueError as e:
             return JSONResponse(status_code=400, content={"error": str(e)})
+        finally:
+            _job.clear()
     log.info("diarized %.0f s in %.1f s, %d turns", duration, time.monotonic() - t, len(turns))
     return {"turns": turns, "speakers": len({s for _, _, s in turns if s != UNKNOWN}),
             "speaker_limit_reached": full}
+
+
+@app.get("/v1/progress")
+async def progress(path: str):
+    """{"stage": "preparing" | "queued" | "diarizing" | "matching_voices", "completed": n, "total": m}
+    of a shared file. Queued means another recording is being diarized."""
+    job = dict(_job)  # a copy: the diarizing thread updates it
+    running = job.pop("path", None)  # None when idle; the warm-up leaves counts without one
+    if running != str(Path(path).resolve()):
+        return {"stage": "queued" if running else "preparing"}
+    return job
 
 
 class EmbedRequest(BaseModel):
