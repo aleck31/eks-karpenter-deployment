@@ -1052,6 +1052,13 @@ ALIGNER_KEEP_GIB = float(os.getenv("ASR_ALIGNER_KEEP_GIB", "2.5"))
 _CLOSE = "”’\"'）)】」』》"
 _SENTENCE_END = re.compile(rf"[。！？；…]+[{_CLOSE}]*|[.!?;]+[{_CLOSE}]*(?=\s|$)")
 _CLAUSE_END = re.compile(rf"[，、：—]+[{_CLOSE}]*|[,:]+[{_CLOSE}]*(?=\s|$)")
+# The marks above that cut even without a space. The aligner splits words at whitespace only and
+# drops punctuation, so "that—a" or "feedback，ok" would come back as one word.
+_WIDE_MARKS = re.compile(rf"[。！？；…，、：—]+[{_CLOSE}]*")
+
+
+def _unglue(text: str) -> str:
+    return _WIDE_MARKS.sub(r"\g<0> ", text)
 # Within an over-long clause, a gap this long between words also ends a cue.
 CUE_PAUSE_SECONDS = 0.4
 # "St. Petersburg" is not two sentences.
@@ -1076,12 +1083,12 @@ class Aligner:
 
     def tokenize(self, text: str) -> list[str]:
         """The units align() returns times for: CJK characters and Latin words."""
-        return self._fa.aligner_processor.tokenize_space_lang(text)
+        return self._fa.aligner_processor.tokenize_space_lang(_unglue(text))
 
     def align(self, audio: np.ndarray, text: str, language: str) -> list[tuple[str, float, float]]:
         with self._lock, self._torch.inference_mode():
             try:
-                result = self._fa.align(audio=(audio, SR), text=text, language=language)[0]
+                result = self._fa.align(audio=(audio, SR), text=_unglue(text), language=language)[0]
             finally:
                 cuda = self._torch.cuda
                 if cuda.is_available() and cuda.memory_reserved() > ALIGNER_KEEP_GIB * 2**30:

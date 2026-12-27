@@ -22,6 +22,7 @@ import threading
 import time
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -954,6 +955,18 @@ def test_segments_break_where_the_speaker_changes(server):
              for i, ch in enumerate("你好吗我很好谢谢")]
     segs = server.sentence_segments(text, words, _units)
     assert [(s["text"], s["speaker"]) for s in segs] == [("你好吗？", 0), ("我很", 0), ("好，谢谢。", 1)]
+
+
+def test_wide_punctuation_between_latin_words_does_not_glue_them(server):
+    def whitespace_words(text):  # as the aligner splits: at spaces, punctuation dropped
+        return [t for t in ("".join(c for c in w if c.isalnum()) for w in text.split()) if t]
+
+    aligner = object.__new__(server.Aligner)
+    aligner._fa = SimpleNamespace(aligner_processor=SimpleNamespace(tokenize_space_lang=whitespace_words))
+    text = "Think about that—a trillion. No feedback，ok."
+    words = [{"word": w, "start": i, "end": i + 0.5} for i, w in enumerate(aligner.tokenize(text))]
+    assert [w["word"] for w in words] == ["Think", "about", "that", "a", "trillion", "No", "feedback", "ok"]
+    assert server.sentence_segments(text, words, aligner.tokenize) is not None
 
 
 def test_speaker_names_count_like_spreadsheet_columns(server):
