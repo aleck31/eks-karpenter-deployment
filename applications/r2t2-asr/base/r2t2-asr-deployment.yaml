@@ -50,6 +50,42 @@ spec:
               snapshot_download(repo, revision=rev, local_dir=path, allow_patterns=patterns)
               with open(marker, "w") as fh:
                   fh.write(rev)
+
+          # Speaker identification: ReDimNet2 code and B3 weights (MIT) from GitHub. The code
+          # runs in the sidecar, so every file is checked against its hash on every start.
+          import hashlib
+          import urllib.request
+
+          COMMIT = "c5bbe0b76e37df698c403f8844e41304ceab6307"
+          RAW = f"https://raw.githubusercontent.com/PalabraAI/redimnet2/{COMMIT}/"
+          FILES = {
+              "redimnet2/__init__.py": "a1035c35f9707dfc1b943252b2627e367c92eb2ace06bbdb1a0e39000494753b",
+              "redimnet2/layers/attention.py": "979627de7cb100102ab02b40d97c5d4a6c26db3f386220c873bb887937de7e21",
+              "redimnet2/layers/blocks.py": "27d7b3dd4f184b28a33232d9877e33492ba2b3ab9ab5140b5157310dfb74f872",
+              "redimnet2/layers/convnext.py": "0d82c2c448e5dcaed5311462b5a6f694126b56ed6d8f7dfa99bcf73469a7445d",
+              "redimnet2/layers/features.py": "5ef8dfb33c3330bddb3c65f693bfe0df597056a287ced99450550e4f5ba34979",
+              "redimnet2/layers/features_tf.py": "cef93647e5a4241c76dd00328200dc2fa5bf428b168f75d23284697a27983498",
+              "redimnet2/layers/layernorm.py": "23900399027f6cae34b260e5778e076e0942ef886204b401221fe7c0c21bcabc",
+              "redimnet2/layers/poolings.py": "f03849e5944e9fa6a7392b60cf3722e3e537a3e5cfd2988bd992c92ffc39a6a6",
+              "redimnet2/layers/redim_structural.py": "93bae419bfdf11868c9e52dfb95578762b9c0a81e27a32ce930adcaefe457738",
+              "redimnet2/layers/resblocks.py": "f79fbc2c7a6d88e9aa5efc4f5764ad137eafe1f5481b33ff7ed8811ee6a80778",
+              "redimnet2/redimnet2.py": "3b6bb2b9e8a5766d1286ea18b76f94cfacdd6e895cf4b996efbaf5c5f146dc5b",
+              "b3-vb2+vox2+cnc2_v0-lm.pt": "b64989536ef8822447d72517ad9019b870a951e85a3f176f0ed42d2a4c3d811d",
+          }
+          for name, sha in FILES.items():
+              path = os.path.join("/models/redimnet2", name)
+              if os.path.exists(path) and hashlib.sha256(open(path, "rb").read()).hexdigest() == sha:
+                  continue
+              url = (RAW + name if name.endswith(".py") else
+                     "https://github.com/PalabraAI/redimnet2/releases/download/v1.0.0/" + name)
+              print(f"downloading {name}", flush=True)
+              data = urllib.request.urlopen(url, timeout=300).read()
+              if hashlib.sha256(data).hexdigest() != sha:
+                  raise SystemExit(f"hash mismatch for {url}")
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              with open(path, "wb") as fh:
+                  fh.write(data)
+          print("redimnet2 present")
         env:
         # The image runs offline; the downloader is the one place that needs the Hub.
         - name: HF_HUB_OFFLINE
@@ -135,6 +171,10 @@ spec:
         - name: server
           mountPath: /app/asr-server.py
           subPath: asr-server.py
+          readOnly: true
+        - name: server
+          mountPath: /app/speaker_id.py
+          subPath: speaker_id.py
           readOnly: true
         # API key 文件。整目录挂载而非 subPath，Secret 更新后无需重启即可生效。
         - name: api-keys

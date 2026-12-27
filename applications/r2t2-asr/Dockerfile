@@ -23,7 +23,7 @@ RUN pip install --no-cache-dir --no-deps \
  && python3 -c "import r2t2, fireredvad, kaldi_native_fbank, zhconv, fastapi, uvicorn, multipart, websockets; print('deps ok')"
 
 # Kubernetes 中运行的是 ConfigMap 挂载的那份，这份供本地使用。
-COPY base/asr-server.py /app/asr-server.py
+COPY base/asr-server.py base/speaker_id.py /app/
 
 # 模型目录是本地路径；不设离线模式时 vLLM 会把它当仓库名去 Hugging Face 查询。
 ENV HF_HUB_OFFLINE=1

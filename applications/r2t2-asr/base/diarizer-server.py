@@ -14,12 +14,17 @@ each channel's solo speech is embedded with CAM++ (3D-Speaker, Mandarin) and clu
 outside the channel's main cluster is returned as speaker -1 (unknown). On AliMeeting meetings
 joined to 9-12 speakers this caught 91-99% of the solo windows put on the wrong channel, and
 marked none of an 8-speaker control. The ASR side also calls long speech outside every turn unknown.
+
+/v1/embed returns speaker-identification voiceprints (ReDimNet2 B3) for spans of a recording.
+It has its own thread, so a live request does not wait behind a long file being diarized.
+Matching and thresholds are the ASR server's (speaker_id.py).
 """
 
 import asyncio
 import logging
 import math
 import os
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
@@ -54,6 +59,12 @@ MIN_S, WIN_S = 1.5, 3.0
 # Average-linkage cut, cosine distance. 0.6 marked 0.5% of an 8-speaker control, 0.7 caught
 # only 74% on 12 speakers.
 SPLIT_TAU = 0.65
+# Speaker identification model: ReDimNet2 code and weights, fetched and hash-checked by the
+# initContainer. speaker_id.MODEL_ID in the ASR server names this model and preprocessing.
+SPEAKER_DIR = Path(os.getenv("SPEAKER_MODEL_DIR", "/models/redimnet2"))
+SPEAKER_WEIGHTS = "b3-vb2+vox2+cnc2_v0-lm.pt"
+# A voiceprint is the mean over windows of at most this; shorter speech than MIN_VECTOR_S has none.
+WINDOW_S, MIN_VECTOR_S = 6.0, 0.3
 
 _model = None
 _embedder = None
@@ -61,6 +72,8 @@ _pp = None
 # One recording at a time: inference already uses every thread the container has.
 _pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="diar")
 _busy = asyncio.Lock()
+_speaker = None
+_embed_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="spk")
 
 
 def _load() -> None:
@@ -82,6 +95,48 @@ def _load() -> None:
     _model, _embedder, _pp = m, e.eval(), OmegaConf.structured(PostProcessingParams())
     _diarize_file_samples(np.zeros(SR * 2, dtype=np.float32))  # warm-up
     _embed(np.zeros(SR * 2, dtype=np.float32))
+
+
+def _load_speaker() -> None:
+    global _speaker
+    import torch
+
+    sys.path.insert(0, str(SPEAKER_DIR))
+    from redimnet2.redimnet2 import ReDimNet2Wrap
+
+    d = torch.load(SPEAKER_DIR / SPEAKER_WEIGHTS, map_location="cpu", weights_only=True)
+    m = ReDimNet2Wrap(**d["model_config"])
+    m.load_state_dict(d["state_dict"])
+    _speaker = m.eval()
+    speaker_vector(np.zeros(SR, dtype=np.float32) + 1e-3)  # warm-up
+
+
+def speaker_vector(x: np.ndarray) -> np.ndarray | None:
+    """Unit-norm voiceprint of speech (16 kHz float32), length-weighted over windows."""
+    import torch
+
+    if len(x) < int(MIN_VECTOR_S * SR):
+        return None
+    parts = np.array_split(x, math.ceil(len(x) / (WINDOW_S * SR)))
+    with torch.inference_mode():
+        vectors = [_speaker(torch.from_numpy(p.copy())[None])[0].numpy() for p in parts]
+    v = np.average([v / np.linalg.norm(v) for v in vectors], axis=0, weights=[len(p) for p in parts])
+    return v / np.linalg.norm(v)
+
+
+def _embed_path(path: Path, groups: dict[str, list[tuple[float, float]]]) -> dict:
+    out = {}
+    with sf.SoundFile(path) as f:
+        if f.samplerate != SR or f.channels != 1:
+            raise ValueError(f"expected 16 kHz mono, got {f.samplerate} Hz x {f.channels}")
+        for name, spans in groups.items():
+            pieces = []
+            for b, e in spans:
+                f.seek(int(round(b * SR)))
+                pieces.append(f.read(int(round((e - b) * SR)), dtype="float32"))
+            v = speaker_vector(np.concatenate(pieces)) if pieces else None
+            out[name] = None if v is None else [round(float(x), 6) for x in v]
+    return out
 
 
 def cap_speakers(preds: np.ndarray, k: int, threshold: float = 0.5) -> np.ndarray:
@@ -248,6 +303,10 @@ def _diarize_path(path: Path, max_speakers: int | None):
 @asynccontextmanager
 async def _lifespan(_app):
     await asyncio.get_running_loop().run_in_executor(_pool, _load)
+    try:
+        await asyncio.get_running_loop().run_in_executor(_embed_pool, _load_speaker)
+    except Exception:  # diarization works without it; identification reports unavailable
+        log.exception("speaker model failed to load")
     yield
 
 
@@ -276,6 +335,28 @@ async def diarize(req: DiarizeRequest):
     log.info("diarized %.0f s in %.1f s, %d turns", duration, time.monotonic() - t, len(turns))
     return {"turns": turns, "speakers": len({s for _, _, s in turns if s != UNKNOWN}),
             "speaker_limit_reached": full}
+
+
+class EmbedRequest(BaseModel):
+    path: str
+    groups: dict[str, list[tuple[float, float]]]
+
+
+@app.post("/v1/embed")
+async def embed(req: EmbedRequest):
+    """{"embeddings": {group: [192 floats] | null}} for spans (seconds) of a shared file."""
+    if _speaker is None:
+        return JSONResponse(status_code=503, content={"error": "speaker model not loaded"})
+    path = Path(req.path).resolve()
+    if SHARED_DIR not in path.parents or not path.is_file():
+        return JSONResponse(status_code=400, content={"error": "path must be a file in the shared directory"})
+    t = time.monotonic()
+    try:
+        out = await asyncio.get_running_loop().run_in_executor(_embed_pool, _embed_path, path, req.groups)
+    except ValueError as e:
+        return JSONResponse(status_code=400, content={"error": str(e)})
+    log.info("embedded %d groups in %.2f s", len(out), time.monotonic() - t)
+    return {"embeddings": out}
 
 
 @app.get("/health")

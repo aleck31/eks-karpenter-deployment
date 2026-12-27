@@ -56,7 +56,9 @@ multipart/form-data：
 | `timestamp_granularities[]` | `segment`（默认）、`word`，可同时给；仅 `verbose_json`。`word` 时返回 `words` |
 | `chunking_strategy` | 接受并忽略：上传总是在停顿处切段识别 |
 | `max_speakers` | 扩展，仅 `diarized_json`。1-8，可能发言的最多人数；多出的说话人并入最相近的一位。给出时不做 8 人上限的声纹核对 |
-| `known_speaker_names[]` / `known_speaker_references[]` | 尚不支持，给出时返回 400 |
+| `known_speaker_names[]` / `known_speaker_references[]` | 尚不支持，给出时返回 400；认人用下面的 `speaker_candidates` |
+| `speaker_candidates` | 扩展，仅 `diarized_json`。候选声纹 JSON，见[说话人识别](#说话人识别扩展) |
+| `speaker_embeddings` | 扩展，仅 `diarized_json`。`true` 时每个说话人返回声纹向量 |
 
 响应：
 
@@ -148,6 +150,72 @@ multipart/form-data：
   （`resp.warnings` 或 `resp.model_extra["warnings"]`），openai-go 在 `resp.JSON.ExtraFields["warnings"]`；
   严格按 schema 拒绝未知字段的客户端会出错。
 
+## 说话人识别（扩展）
+
+认出一段语音是候选中的谁。服务端**不保存声纹、不分配 ID、不知道姓名**：调用方登记声纹并保存“ID ↔ 向量 ↔ 人”，每次请求带上候选。本节接口和字段都不属于 OpenAI 规范；不带候选时行为不变。声纹只是提示，不能当身份认证（不防录音重放和语音合成）。
+
+### 登记：POST /v1/speakers/embeddings
+
+| 字段 | 说明 |
+|------|------|
+| `file` | 必填。格式同上传格式 |
+| `segments` | 可选。`{"张三": [[开始, 结束], …], "李四": [...]}`（秒），每个键返回一个向量；不给时整个文件返回一个 |
+
+```json
+{"model": "redimnet2-b3-vb2+vox2+cnc2-lm-v1", "dimension": 192, "encoding": "base64_float32_le", "normalized": true,
+ "embeddings": [{"label": "张三", "speech_seconds": 14.2, "embedding": "AAAA…"},
+                {"label": "李四", "speech_seconds": 0.8, "embedding": null}]}
+```
+
+只计语音部分（静音不算），每个向量最多用最长的 60 秒语音；语音不足 2 秒时 `embedding` 为 `null`。向量是 192 个 little-endian float32 的 base64，已归一化。建议每人用实际使用的设备和距离各录几段。
+
+### 候选格式
+
+```json
+[{"id": "spk_01", "embeddings": [{"model": "redimnet2-b3-vb2+vox2+cnc2-lm-v1", "embedding": "AAAA…"}]}]
+```
+
+最多 200 个 ID，每个 ID 1–5 个向量（取最像的一个打分）。`model` 与服务当前版本不同的向量被忽略，并在 `ignored_candidates` 中返回（`[{"id": "spk_01", "vectors": 1}]`）；全部不同时结果为 `unavailable`（`model_mismatch`）。模型更换后需用原录音重新登记。
+
+### 结果
+
+实时和文件用同一套字段：
+
+| 字段 | 说明 |
+|------|------|
+| `status` | `matched`、`uncertain`、`unknown`、`unavailable` |
+| `reason` | `uncertain`：`too_short`（语音不足 1 秒）、`borderline_score`、`close_candidates`；`unavailable`：`model_mismatch`、`invalid_candidates`、`compute_failed`、`timeout`；否则 `null` |
+| `speaker` | 仅 `matched`：`{"id", "score"}` |
+| `candidates` | 前 3 名 `{"id", "score"}`，`uncertain`、`unknown` 也给，可用于提示“可能是谁” |
+| `speech_seconds` | 用于判断的语音时长 |
+| `embedding` | 仅要求返回时：本段声纹；语音不足 2 秒为 `null` |
+
+分数是余弦相似度，不是概率。门槛在服务端，随语音时长和候选人数提高：按陌生人误认约 1% 取 `matched`，约 5% 取 `borderline_score` 下限。**识别出任何问题都不会让转录失败。**
+
+**文件**（`diarized_json` + `speaker_candidates` / `speaker_embeddings`）：响应顶层增加 `speakers`（每个说话人标签一条，字段同上加 `label`）、`speaker_model`、`ignored_candidates`。`segments[].speaker` 仍是 A、B、…；超过 8 人时的 `"unknown"` 不在 `speakers` 中。两个标签匹配到同一个 ID 时都照常返回，是否合并由调用方决定。按每个说话人无重叠部分的语音（最多 60 秒）比对。候选超过约 1 MB 时仍可作表单字段上传（上限 4 MB）。
+
+**实时**：`session.update` 的 `session` 中带 `x_speaker`：
+
+```json
+{"type": "session.update", "session": {"type": "transcription",
+  "x_speaker": {"candidates": [...], "return_embedding": false}}}
+```
+
+`session.updated` 回显 `x_speaker: {"model", "candidates": 有效人数, "ignored_candidates", "error", "return_embedding"}`；候选有问题时不发 `error` 事件，会话照常。之后**每次 `commit` 恰好返回一条** `x_speaker.completed`，合并上次 commit（或 clear）以来的全部语音（最多最近 30 秒），排在本次 commit 的 `…transcription.completed` 之后；用 `server_vad` 时也要在一句话说完时 `commit`（没有新语音也可以），1 秒内算不完返回 `unavailable` / `timeout`。`x_speaker: null` 关闭。
+
+```json
+{"type": "x_speaker.completed", "item_ids": ["item_a", "item_b"], "model": "redimnet2-b3-vb2+vox2+cnc2-lm-v1",
+ "ignored_candidates": [], "status": "matched", "reason": null, "speech_seconds": 3.8,
+ "speaker": {"id": "spk_01", "score": 0.566},
+ "candidates": [{"id": "spk_01", "score": 0.566}, {"id": "spk_02", "score": 0.401}]}
+```
+
+openai-python 收到未知事件不报错，但会解析成别的事件类型，应按 `event.type` 判断。
+
+### 效果参考
+
+会议录音、跨场次实测（可作成员的只有 17 人，样本偏小）：陌生人误认 1% 时，单句 1 / 2 / 3 秒认对 59% / 78% / 82%，整场比对 44 个候选时 87%。0.5 秒约 31%。近处录音登记、远处使用会明显下降。
+
 ## POST /v1/audio/alignments（扩展）
 
 已知文本的强制对齐：给出音频与其中说的文本，返回每句、每词的时间。**不做识别**，
@@ -234,7 +302,7 @@ VAD 每攒够 50 ms 音频运行一次；客户端停止发送 100 ms 后会把�
 - **delta 只追加、不改写**，在说话过程中即开始发送（早于该轮的 committed），`completed.transcript` 等于该轮 delta 依次拼接。
 - **`turn_detection: null` 时**，客户端长时间不 commit，服务端会在轮次满 15 秒后的停顿处、或 30 秒时自行提交（发 `committed` 后接 `completed`），以限制单轮计算量。
 - 不支持：`audio/pcmu`、`audio/pcma`、`semantic_vad`、`noise_reduction`、`include`（logprobs）、`keywords`、`delay`。字段若出现则忽略，格式与 turn_detection 类型不支持时报错。
-- `diarized_json`：最多 8 人；`known_speaker_names[]` / `known_speaker_references[]` 尚不支持（返回 400）；`chunking_strategy` 忽略；`prompt` 仍然生效（OpenAI 的 diarize 模型不支持）；`max_speakers` 为扩展。
+- `diarized_json`：最多 8 人；`known_speaker_names[]` / `known_speaker_references[]` 尚不支持（返回 400），认人用扩展的[说话人识别](#说话人识别扩展)；`chunking_strategy` 忽略；`prompt` 仍然生效（OpenAI 的 diarize 模型不支持）；`max_speakers` 为扩展。
 - 仅支持中文与英文。
 
 ## 其他

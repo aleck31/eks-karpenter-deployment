@@ -38,8 +38,10 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
-from fastapi import FastAPI, File, Form, UploadFile, WebSocket, WebSocketDisconnect
+import speaker_id
+from fastapi import FastAPI, File, Form, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
+from fastapi.routing import APIRoute
 
 log = logging.getLogger("uvicorn.error")
 
@@ -1308,6 +1310,93 @@ async def diarize(audio: np.ndarray, max_speakers: int | None) -> tuple[list[tup
         path.unlink(missing_ok=True)
 
 
+# --- speaker identification (embeddings from the diarizer sidecar) ---
+
+EMBED_CAP_S = 60.0             # speech used per voiceprint
+UTTERANCE_MAX_S = 30.0         # realtime: audio kept since the last commit
+UTTERANCE_EMBED_CAP_S = 20.0   # realtime: speech used for the result
+SPEAKER_TIMEOUT_S = 1.0        # realtime: deadline for x_speaker.completed
+SPEAKER_FORM_LIMIT = 4 * 1024 * 1024  # 200 candidates x 5 vectors is about 1.1 MB
+# Its own threads: a live result must not queue behind the segments of a long upload.
+_speaker_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="speaker")
+
+
+async def _run_speaker(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(_speaker_pool, fn, *args)
+
+
+async def embed_groups(audio: np.ndarray, groups: dict[str, list[tuple[float, float]]],
+                       cap_s: float = EMBED_CAP_S) -> dict[str, tuple[np.ndarray | None, float]]:
+    """(voiceprint, seconds of speech) per group of (start, end) spans of `audio`.
+
+    Only the speech used goes to the sidecar, longest spans first, at most `cap_s` per group."""
+    import httpx
+
+    pieces, layout, seconds, pos = [], {}, {}, 0
+    for name, spans in groups.items():
+        seconds[name] = sum(e - s for s, e in spans)
+        left, ranges = int(cap_s * SR), []
+        for s, e in sorted(spans, key=lambda x: x[0] - x[1]):
+            part = audio[int(s * SR):int(e * SR)][:left]
+            if left <= 0 or not len(part):
+                continue
+            ranges.append((pos / SR, (pos + len(part)) / SR))
+            pieces.append(part)
+            pos += len(part)
+            left -= len(part)
+        layout[name] = ranges
+    if not pieces:
+        return {name: (None, seconds[name]) for name in groups}
+    path = DIARIZER_SHARED_DIR / f"{uuid.uuid4().hex}.wav"
+    try:
+        await _run_speaker(_write_wav, path, np.concatenate(pieces))
+        async with httpx.AsyncClient(timeout=httpx.Timeout(120.0, connect=5.0)) as c:
+            r = await c.post(f"{DIARIZER_URL}/v1/embed", json={"path": str(path), "groups": layout})
+        r.raise_for_status()
+        vectors = r.json()["embeddings"]
+    finally:
+        path.unlink(missing_ok=True)
+    return {name: (None if vectors.get(name) is None else np.asarray(vectors[name], dtype=np.float32),
+                   seconds[name]) for name in groups}
+
+
+def speaker_result(vector, seconds: float, gallery: speaker_id.Gallery, return_embedding: bool) -> dict:
+    out = speaker_id.identify(vector, seconds, gallery)
+    if return_embedding:
+        keep = vector is not None and seconds >= speaker_id.MIN_EMBED_S
+        out["embedding"] = speaker_id.encode(vector) if keep else None
+    return out
+
+
+async def identify_speakers(audio: np.ndarray, turns: list[tuple[float, float, int]],
+                            spans: list[tuple[float, float]], gallery: speaker_id.Gallery,
+                            return_embedding: bool) -> dict[int, dict]:
+    """A result per diarized speaker, from the speech where nobody else talks."""
+    solo = speaker_id.solo_spans(turns)
+    groups = {str(spk): speaker_id.intersect(solo.get(spk, []), spans)
+              for spk in {t[2] for t in turns} if spk != UNKNOWN_SPEAKER}
+    try:
+        if gallery.count or return_embedding:
+            found = await embed_groups(audio, groups)
+        else:
+            found = {k: (None, sum(e - s for s, e in v)) for k, v in groups.items()}
+    except Exception:
+        log.exception("speaker identification failed")
+        return {int(k): speaker_id.unavailable("compute_failed") for k in groups}
+    return {int(k): speaker_result(v, sec, gallery, return_embedding) for k, (v, sec) in found.items()}
+
+
+async def identify_utterance(audio: np.ndarray, gallery: speaker_id.Gallery,
+                             return_embedding: bool) -> dict:
+    """The result for everything said since the last commit (realtime)."""
+    spans = await _run_speaker(_vad.speech_spans, audio) if len(audio) else []
+    seconds = sum(e - s for s, e in spans)
+    vector = None
+    if spans and (gallery.count or return_embedding):
+        vector = (await embed_groups(audio, {"u": spans}, UTTERANCE_EMBED_CAP_S))["u"][0]
+    return speaker_result(vector, seconds, gallery, return_embedding)
+
+
 def assign_speakers(words: list[dict], turns: list[tuple[float, float, int]],
                     limit_reached: bool = False) -> list[dict]:
     """Give each word the speaker that covers most of it, or the nearest turn when none does.
@@ -1365,7 +1454,8 @@ def _segment_speaker(start: float, end: float, turns: list[tuple[float, float, i
 
 
 def diarized_body(text: str, duration: float, segments: list[dict], usage: dict,
-                  limit_reached: bool = False) -> dict:
+                  limit_reached: bool = False, speakers: dict[int, dict] | None = None,
+                  ignored: list[dict] | None = None) -> dict:
     """OpenAI TranscriptionDiarized. Speakers become A, B, ... in order of first appearance;
     UNKNOWN_SPEAKER becomes "unknown". With limit_reached, adds `warnings` (an extension)."""
     names: dict = {UNKNOWN_SPEAKER: "unknown"}
@@ -1381,6 +1471,12 @@ def diarized_body(text: str, duration: float, segments: list[dict], usage: dict,
             "segments": out, "usage": usage}
     if limit_reached:
         body["warnings"] = [SPEAKER_LIMIT_WARNING]
+    if speakers is not None:
+        # "unknown" (over 8 speakers) is not one person, so it gets no entry.
+        body["speakers"] = [{"label": name, **speakers.get(i, speaker_id.identify(None, 0.0, speaker_id.Gallery()))}
+                            for i, name in names.items() if i != UNKNOWN_SPEAKER]
+        body["speaker_model"] = speaker_id.MODEL_ID
+        body["ignored_candidates"] = ignored or []
     return body
 
 
@@ -1416,7 +1512,19 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-@app.post("/v1/audio/transcriptions")
+class _LargeFormRoute(APIRoute):
+    """Form fields up to SPEAKER_FORM_LIMIT: speaker_candidates can pass Starlette's 1 MB."""
+
+    def get_route_handler(self):
+        handle = super().get_route_handler()
+
+        async def wrapped(request: Request):
+            await request.form(max_part_size=SPEAKER_FORM_LIMIT)  # cached; FastAPI reads it again
+            return await handle(request)
+
+        return wrapped
+
+
 async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
                          language: str = Form(""), prompt: str = Form(""),
                          response_format: str = Form("json"), stream: bool = Form(False),
@@ -1429,6 +1537,7 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
                          known_speaker_references: list[str] | None = Form(
                              None, alias="known_speaker_references[]"),
                          max_speakers: int | None = Form(None),
+                         speaker_candidates: str = Form(""), speaker_embeddings: bool = Form(False),
                          x_policy: str = Form(""), x_step_ms: str = Form("")):
     """OpenAI /v1/audio/transcriptions.
 
@@ -1437,8 +1546,9 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
     verbose_json / srt / vtt segments are sentences, and
     timestamp_granularities[]=word adds `words`. diarized_json adds a speaker
     to every segment; `chunking_strategy` is accepted and ignored (uploads are
-    always cut at pauses), `max_speakers` is an extension. `x_*` fields are
-    tuning knobs honoured only with ASR_ALLOW_TUNING=1.
+    always cut at pauses), `max_speakers`, `speaker_candidates` and
+    `speaker_embeddings` are extensions. `x_*` fields are tuning knobs honoured
+    only with ASR_ALLOW_TUNING=1.
     """
     if not (_ready and _alive()):
         return _unavailable()
@@ -1460,6 +1570,17 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
         return _error_response(ApiError(
             f"max_speakers must be 1-{DIARIZER_MAX_SPEAKERS}, with response_format diarized_json",
             "invalid_value", "max_speakers"))
+    identify = bool(speaker_candidates) or speaker_embeddings
+    if identify and not diarized:
+        return _error_response(ApiError(
+            "speaker_candidates and speaker_embeddings need response_format diarized_json",
+            "invalid_value", "speaker_candidates" if speaker_candidates else "speaker_embeddings"))
+    gallery = speaker_id.Gallery()
+    if speaker_candidates:
+        try:
+            gallery = speaker_id.parse_candidates(json.loads(speaker_candidates))
+        except ValueError:
+            gallery = speaker_id.Gallery(error="invalid_candidates")
     if stream and response_format not in ("json", "text"):
         return _error_response(ApiError(
             "stream is only supported with response_format json or text",
@@ -1572,7 +1693,10 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
         for s in segments:
             if "speaker" not in s:
                 s["speaker"] = _segment_speaker(s["start"], s["end"], turns, limit_reached)
-        return diarized_body(text, duration, segments, usage, limit_reached)
+        speakers = None
+        if identify:
+            speakers = await identify_speakers(audio, turns, spans, gallery, speaker_embeddings)
+        return diarized_body(text, duration, segments, usage, limit_reached, speakers, gallery.ignored)
     if response_format in ("srt", "vtt"):
         return PlainTextResponse(_subtitles(segments, response_format))
     body = {"task": "transcribe", "language": (detected or "").lower() or None,
@@ -1583,6 +1707,66 @@ async def transcriptions(file: UploadFile = File(...), model: str = Form(""),
         body["segments"] = segments
     body["usage"] = usage
     return body
+
+
+app.router.add_api_route("/v1/audio/transcriptions", transcriptions, methods=["POST"],
+                         response_model=None, route_class_override=_LargeFormRoute)
+
+
+def _parse_segments(value: str) -> dict[str, list[tuple[float, float]]] | None:
+    """{"label": [[start, end], ...]} in seconds, sorted and merged. Raises ValueError."""
+    if not value:
+        return None
+    body = json.loads(value)
+    if not isinstance(body, dict) or not body:
+        raise ValueError("segments must be an object of label to [start, end] pairs")
+    out = {}
+    for label, pairs in body.items():
+        merged: list[tuple[float, float]] = []
+        for pair in sorted((float(a), float(b)) for a, b in pairs):
+            if not 0 <= pair[0] < pair[1]:
+                raise ValueError(f"segment {list(pair)} of {label!r} is not 0 <= start < end")
+            if merged and pair[0] <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], pair[1]))
+            else:
+                merged.append(pair)
+        out[label] = merged
+    return out
+
+
+@app.post("/v1/speakers/embeddings")
+async def speaker_embeddings_endpoint(file: UploadFile = File(...), segments: str = Form("")):
+    """Voiceprints for the caller to store (an extension; OpenAI has no equivalent).
+
+    One for the file's speech, or one per label of `segments`, from the speech inside its
+    ranges. Nothing is kept here."""
+    if not (_ready and _alive()):
+        return _unavailable()
+    if not DIARIZER_URL:
+        return _error_response(ApiError("This deployment has no speaker model",
+                                        "unsupported_value", "file"))
+    try:
+        wanted = _parse_segments(segments)
+    except (ValueError, TypeError) as e:
+        return _error_response(ApiError(f"Invalid segments: {e}", "invalid_value", "segments"))
+    audio = await _run(decode_upload, file.file)
+    if audio is None or len(audio) == 0:
+        return _error_response(ApiError("Could not decode the uploaded audio.", "invalid_audio", "file"))
+    spans = await _run(_vad.speech_spans, audio)
+    groups = ({"": spans} if wanted is None else
+              {label: speaker_id.intersect(ranges, spans) for label, ranges in wanted.items()})
+    try:
+        found = await embed_groups(audio, groups)
+    except Exception:
+        log.exception("speaker embedding failed")
+        return _error_response(ApiError("Speaker embedding failed.", "speaker_embedding_failed",
+                                        kind="server_error", status=500))
+    return {"model": speaker_id.MODEL_ID, "dimension": speaker_id.DIM,
+            "encoding": "base64_float32_le", "normalized": True,
+            "embeddings": [{"label": label or None, "speech_seconds": round(seconds, 1),
+                            "embedding": speaker_id.encode(v)
+                            if v is not None and seconds >= speaker_id.MIN_EMBED_S else None}
+                           for label, (v, seconds) in found.items()]}
 
 
 @app.post("/v1/audio/alignments")
@@ -1778,6 +1962,7 @@ class RealtimeConfig:
     prefix_padding_ms: int = VAD_PREFIX_PADDING_MS
     stream_policy: SegmentPolicy = STREAM_POLICY
     vad_policy: SegmentPolicy = VAD_POLICY
+    speaker: tuple[speaker_id.Gallery, bool] | None = None  # (candidates, return_embedding)
 
     def session_json(self, sid: str) -> dict:
         td = None
@@ -1788,7 +1973,13 @@ class RealtimeConfig:
                 td["threshold"] = self.vad_threshold
         transcription = {"model": MODEL_ID, "prompt": self.prompt}
         transcription["language"] = _iso(self.language)
-        return {"type": "transcription", "id": sid, "object": "realtime.transcription_session",
+        extra = {}
+        if self.speaker:
+            gallery, return_embedding = self.speaker
+            extra["x_speaker"] = {"model": speaker_id.MODEL_ID, "candidates": gallery.count,
+                                  "ignored_candidates": gallery.ignored, "error": gallery.error,
+                                  "return_embedding": return_embedding}
+        return {**extra, "type": "transcription", "id": sid, "object": "realtime.transcription_session",
                 "audio": {"input": {"format": {"type": "audio/pcm", "rate": self.rate},
                                     "transcription": transcription,
                                     "turn_detection": td}},
@@ -1804,6 +1995,17 @@ def apply_session_update(msg: dict, cfg: RealtimeConfig) -> RealtimeConfig:
         raise ApiError("This server only supports transcription sessions",
                        "invalid_value", "session.type")
     new = RealtimeConfig(**cfg.__dict__)
+    if "x_speaker" in sess:
+        # Problems with the candidates never reject the update: clients drop the
+        # connection on `error`, and transcription must go on regardless.
+        spec = sess["x_speaker"]
+        if spec is None:
+            new.speaker = None
+        elif not isinstance(spec, dict):
+            new.speaker = (speaker_id.Gallery(error="invalid_candidates"), False)
+        else:
+            new.speaker = (speaker_id.parse_candidates(spec.get("candidates")),
+                           bool(spec.get("return_embedding")))
     audio_in = ((sess.get("audio") or {}).get("input") or {})
     if not isinstance(audio_in, dict):
         raise ApiError("session.audio.input must be an object", "invalid_value",
@@ -1910,7 +2112,9 @@ async def _realtime_session(ws: WebSocket) -> None:
 
     work: asyncio.Queue = asyncio.Queue()
     state = {"session": None, "resampler": Resampler(cfg.rate), "turn": Turn(),
-             "previous_item_id": None, "buffered": False}
+             "previous_item_id": None, "buffered": False,
+             # Since the last commit or clear: audio (only with x_speaker) and item ids.
+             "utterance": np.zeros(0, dtype=np.float32), "items": []}
 
     def make_session() -> Session:
         overrides = {}
@@ -1950,7 +2154,26 @@ async def _realtime_session(ws: WebSocket) -> None:
                 code = _iso(e.language)
                 event["languages"] = [{"code": code}] if code else []
                 await send(event)
+                if cfg.speaker:
+                    state["items"].append(turn.item_id)
                 state["turn"] = Turn()
+
+    def reset_utterance() -> None:
+        state["utterance"], state["items"] = np.zeros(0, dtype=np.float32), []
+
+    async def speaker_completed() -> None:
+        """Exactly one result per commit, after its transcripts (an extension)."""
+        gallery, return_embedding = cfg.speaker
+        try:
+            result = await asyncio.wait_for(
+                identify_utterance(state["utterance"], gallery, return_embedding), SPEAKER_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            result = speaker_id.unavailable("timeout")
+        except Exception:
+            log.exception("speaker identification failed")
+            result = speaker_id.unavailable("compute_failed")
+        await send({"type": "x_speaker.completed", "item_ids": state["items"],
+                    "model": speaker_id.MODEL_ID, "ignored_candidates": gallery.ignored, **result})
 
     async def processor() -> None:
         unflushed = False
@@ -1971,6 +2194,9 @@ async def _realtime_session(ws: WebSocket) -> None:
                 state["session"] = await _run(make_session)
             session = state["session"]
             unflushed = kind == "audio"
+            if kind == "audio" and cfg.speaker:
+                keep = int(UTTERANCE_MAX_S * SR)
+                state["utterance"] = np.concatenate([state["utterance"], payload])[-keep:]
             if kind == "config":
                 session.configure(cfg.language, cfg.server_vad, cfg.stream_policy,
                                   cfg.vad_policy, cfg.prompt)
@@ -1983,7 +2209,11 @@ async def _realtime_session(ws: WebSocket) -> None:
                     await emit(await _run(session.feed, tail))
                 await commit_turn()
                 await emit(await _run(session.finalize))
+                if cfg.speaker:
+                    await speaker_completed()
+                reset_utterance()
             elif kind == "clear":
+                reset_utterance()
                 await _run(session.clear)
                 state["turn"] = Turn()
                 state["buffered"] = False

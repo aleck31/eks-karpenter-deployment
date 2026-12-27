@@ -17,6 +17,7 @@ import importlib.util
 import io
 import json
 import re
+import sys
 import threading
 import time
 import wave
@@ -28,6 +29,7 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 SERVER = Path(__file__).resolve().parents[1] / "base" / "asr-server.py"
+sys.path.insert(0, str(SERVER.parent))  # speaker_id, as uvicorn --app-dir /app has it
 SR = 16000
 SCRIPT = "今天天气不错我们去公园散步吧"
 
@@ -1001,3 +1003,164 @@ def test_http_diarized_json_errors(server, monkeypatch):
     assert known.status_code == 400 and known.json()["error"]["param"] == "known_speaker_names"
     assert cap.status_code == 400 and cap.json()["error"]["param"] == "max_speakers"
     assert many.status_code == 400 and many.json()["error"]["param"] == "max_speakers"
+
+
+# --- speaker identification ---
+
+def _voice(*weights):
+    v = np.zeros(192)
+    v[: len(weights)] = weights
+    return v / np.linalg.norm(v)
+
+
+def _candidate(server, cid, v, model=None):
+    return {"id": cid, "embeddings": [{"model": model or server.speaker_id.MODEL_ID,
+                                       "embedding": server.speaker_id.encode(v)}]}
+
+
+def _fake_embed(server, monkeypatch, vectors):
+    """Sidecar stand-in: the voice of each group by name, its seconds from the spans."""
+    calls = []
+
+    async def embed_groups(audio, groups, cap_s=60.0):
+        calls.append(groups)
+        return {k: (vectors.get(k), sum(e - s for s, e in v)) for k, v in groups.items()}
+
+    monkeypatch.setattr(server, "embed_groups", embed_groups)
+    monkeypatch.setattr(server, "DIARIZER_URL", "http://diarizer")
+    return calls
+
+
+def test_http_diarized_json_identifies_each_speaker_but_not_unknown(server, monkeypatch):
+    audio = _two_segment_upload(server, monkeypatch)
+    _fake_embed(server, monkeypatch, {"3": _voice(1, 0), "1": _voice(0, 1)})
+
+    async def fake_diarize(a, max_speakers):
+        return [(0.0, 2.4, 3), (2.6, 4.0, 1), (4.0, 5.0, server.UNKNOWN_SPEAKER)], True
+
+    monkeypatch.setattr(server, "diarize", fake_diarize)
+    candidates = [_candidate(server, "alice", _voice(1, 0)), _candidate(server, "old", _voice(1), "v0")]
+    candidates += [_candidate(server, f"p{i}", _voice(0, 0, 1, i)) for i in range(2)]
+    with TestClient(server.app) as c:
+        server._vad = FakeVad(spans=[(0.0, 2.0), (3.0, 5.0)])
+        server._aligner = FakeAligner()
+        r = _diarized(c, audio, speaker_candidates=json.dumps(candidates), speaker_embeddings="true")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    speakers = {s["label"]: s for s in body["speakers"]}
+    assert set(speakers) == {s["speaker"] for s in body["segments"]} - {"unknown"}
+    assert speakers["A"]["status"] == "matched" and speakers["A"]["speaker"]["id"] == "alice"
+    assert speakers["A"]["embedding"] and speakers["A"]["speech_seconds"] == 2.0
+    assert speakers["B"]["status"] == "unknown" and speakers["B"]["embedding"] is None  # 1 s of speech
+    assert body["ignored_candidates"] == [{"id": "old", "vectors": 1}]
+    assert body["speaker_model"] == server.speaker_id.MODEL_ID
+
+
+def test_http_identification_problems_never_fail_the_transcription(server, monkeypatch):
+    audio = _two_segment_upload(server, monkeypatch)
+    _fake_embed(server, monkeypatch, {})
+
+    async def fake_diarize(a, max_speakers):
+        return [(0.0, 5.0, 0)], False
+
+    async def broken(*a, **k):
+        raise RuntimeError("sidecar down")
+
+    monkeypatch.setattr(server, "diarize", fake_diarize)
+    monkeypatch.setattr(server, "embed_groups", broken)
+    stale = json.dumps([_candidate(server, "old", _voice(1), "v0")])
+    good = json.dumps([_candidate(server, "a", _voice(1))])
+    with TestClient(server.app) as c:
+        reasons = [_diarized(c, audio, speaker_candidates=v).json()["speakers"][0]["reason"]
+                   for v in (stale, "not json", good)]
+        wrong_format = _post(c, audio, speaker_candidates=good)
+    assert reasons == ["model_mismatch", "invalid_candidates", "compute_failed"]
+    assert wrong_format.status_code == 400 and wrong_format.json()["error"]["param"] == "speaker_candidates"
+
+
+def test_http_accepts_candidates_over_a_megabyte(server, monkeypatch):
+    audio = _two_segment_upload(server, monkeypatch)
+    _fake_embed(server, monkeypatch, {"0": _voice(1)})
+
+    async def fake_diarize(a, max_speakers):
+        return [(0.0, 5.0, 0)], False
+
+    monkeypatch.setattr(server, "diarize", fake_diarize)
+    candidates = [{"id": f"p{i}", "embeddings": _candidate(server, "x", _voice(1, i))["embeddings"] * 5}
+                  for i in range(200)]
+    value = json.dumps(candidates, indent=1)
+    assert len(value) > 1024 * 1024
+    with TestClient(server.app) as c:
+        r = _diarized(c, audio, speaker_candidates=value)
+    assert r.status_code == 200, r.text
+    assert r.json()["speakers"][0]["status"] in ("matched", "uncertain")
+
+
+def test_http_speaker_embeddings_uses_the_speech_in_each_labels_segments(server, monkeypatch):
+    calls = _fake_embed(server, monkeypatch, {"alice": _voice(1), "bob": _voice(0, 1)})
+    with TestClient(server.app) as c:
+        server._vad = FakeVad(spans=[(0.0, 4.0)])
+        files = {"file": ("a.wav", wav_bytes(tone(5.0)), "audio/wav")}
+        r = c.post("/v1/speakers/embeddings", files=files,
+                   data={"segments": json.dumps({"alice": [[0, 2], [1, 3]], "bob": [[3.5, 5]]})})
+        bad = c.post("/v1/speakers/embeddings", files=files, data={"segments": '{"a": [[2, 1]]}'})
+    assert r.status_code == 200, r.text
+    assert calls[0] == {"alice": [(0.0, 3.0)], "bob": [(3.5, 4.0)]}
+    body = r.json()
+    assert (body["model"], body["dimension"], body["normalized"]) == (server.speaker_id.MODEL_ID, 192, True)
+    alice, bob = body["embeddings"]
+    assert np.allclose(server.speaker_id.decode(alice["embedding"]), _voice(1))
+    assert bob == {"label": "bob", "speech_seconds": 0.5, "embedding": None}
+    assert bad.status_code == 400 and bad.json()["error"]["param"] == "segments"
+
+
+def _speaker_session(ws, spec):
+    ws.send_text(json.dumps({"type": "session.update", "session": {
+        "type": "transcription", "x_speaker": spec,
+        "audio": {"input": {"format": {"type": "audio/pcm", "rate": SR}}}}}))
+    return _recv_until(ws, "session.updated")[-1]
+
+
+def test_realtime_one_speaker_result_after_an_empty_commit(server, monkeypatch):
+    _fake_embed(server, monkeypatch, {"u": _voice(1)})
+    with TestClient(server.app) as c, c.websocket_connect("/v1/realtime") as ws:
+        ws.receive_text()
+        updated = _speaker_session(ws, {"candidates": [_candidate(server, "alice", _voice(1))]})
+        assert updated["session"]["x_speaker"]["candidates"] == 1
+        server._vad.spans = [(0.0, 1.5), (2.5, 4.0)]
+        _append(ws, np.concatenate([tone(1.5), silence(1.0), tone(1.5), silence(1.0)]))
+        events = []
+        while sum(e["type"].endswith("transcription.completed") for e in events) < 2:
+            events += [json.loads(ws.receive_text())]
+        ws.send_text(json.dumps({"type": "input_audio_buffer.commit"}))  # nothing new since
+        events += _recv_until(ws, "x_speaker.completed")
+    done = [e for e in events if e["type"].endswith("transcription.completed")]
+    result = events[-1]
+    assert events[-2] == done[-1]  # after the commit's own transcript
+    assert result["item_ids"] == [e["item_id"] for e in done]
+    assert (result["status"], result["speaker"]["id"], result["speech_seconds"]) == ("matched", "alice", 3.0)
+    assert sum(e["type"] == "x_speaker.completed" for e in events) == 1
+
+
+def test_realtime_bad_candidates_give_unavailable_and_no_error_event(server, monkeypatch):
+    _fake_embed(server, monkeypatch, {})
+    with TestClient(server.app) as c, c.websocket_connect("/v1/realtime") as ws:
+        ws.receive_text()
+        updated = _speaker_session(ws, {"candidates": "nope"})
+        assert updated["session"]["x_speaker"]["error"] == "invalid_candidates"
+        _append(ws, tone(1.0))
+        ws.send_text(json.dumps({"type": "input_audio_buffer.commit"}))
+        events = _recv_until(ws, "x_speaker.completed")
+    assert not any(e["type"] == "error" for e in events)
+    assert events[-1]["status"] == "unavailable" and events[-1]["reason"] == "invalid_candidates"
+
+
+def test_realtime_without_candidates_is_unchanged(server):
+    with TestClient(server.app) as c, c.websocket_connect("/v1/realtime") as ws:
+        ws.receive_text()
+        _session(ws, format={"type": "audio/pcm", "rate": SR}, turn_detection=None)
+        _append(ws, tone(1.0))
+        ws.send_text(json.dumps({"type": "input_audio_buffer.commit"}))
+        _recv_until(ws, "conversation.item.input_audio_transcription.completed")
+        ws.send_text(json.dumps({"type": "input_audio_buffer.commit"}))  # buffer is empty
+        assert json.loads(ws.receive_text())["type"] == "error"
