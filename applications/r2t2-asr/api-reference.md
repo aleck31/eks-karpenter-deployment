@@ -201,7 +201,7 @@ multipart/form-data：
   "x_speaker": {"candidates": [...], "return_embedding": false}}}
 ```
 
-`session.updated` 回显 `x_speaker: {"model", "candidates": 有效人数, "ignored_candidates", "error", "return_embedding"}`；候选有问题时不发 `error` 事件，会话照常。之后**每次 `commit` 恰好返回一条** `x_speaker.completed`，合并上次 commit（或 clear）以来的全部语音（最多最近 30 秒），排在本次 commit 的 `…transcription.completed` 之后；用 `server_vad` 时也要在一句话说完时 `commit`（没有新语音也可以），1 秒内算不完返回 `unavailable` / `timeout`。`x_speaker: null` 关闭。
+`session.updated` 回显 `x_speaker: {"model", "candidates": 有效人数, "ignored_candidates", "error", "return_embedding"}`；候选有问题时不发 `error` 事件，会话照常。之后**每次 `commit` 恰好返回一条** `x_speaker.completed`，合并上次 commit（或 clear）以来的语音（取最近 30 秒内最长的部分，合计至多 10 秒），排在本次 commit 的 `…transcription.completed` 之后；用 `server_vad` 时也要在一句话说完时 `commit`（没有新语音也可以），1 秒内算不完返回 `unavailable` / `timeout`。`x_speaker: null` 关闭。
 
 ```json
 {"type": "x_speaker.completed", "item_ids": ["item_a", "item_b"], "model": "redimnet2-b3-vb2+vox2+cnc2-lm-v1",

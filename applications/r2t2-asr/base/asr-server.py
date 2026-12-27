@@ -1314,7 +1314,7 @@ async def diarize(audio: np.ndarray, max_speakers: int | None) -> tuple[list[tup
 
 EMBED_CAP_S = 60.0             # speech used per voiceprint
 UTTERANCE_MAX_S = 30.0         # realtime: audio kept since the last commit
-UTTERANCE_EMBED_CAP_S = 20.0   # realtime: speech used for the result
+UTTERANCE_EMBED_CAP_S = 10.0   # realtime: speech used; more barely helps and risks the deadline
 SPEAKER_TIMEOUT_S = 1.0        # realtime: deadline for x_speaker.completed
 SPEAKER_FORM_LIMIT = 4 * 1024 * 1024  # 200 candidates x 5 vectors is about 1.1 MB
 # Its own threads: a live result must not queue behind the segments of a long upload.
